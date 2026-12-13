@@ -1486,6 +1486,14 @@ fn fail(error: io::Error) -> Error {
     Error::Script(format!("Interactive terminal: {error}"))
 }
 
+fn update_installed(lines: &[String], current_line: &str) -> bool {
+    let contains_update = |text: &str| {
+        text.contains("Successfully updated to ")
+            || (text.contains("\"status\"") && text.contains("\"updated\""))
+    };
+    lines.iter().any(|line| contains_update(line)) || contains_update(current_line)
+}
+
 pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(Error::InvalidInput(
@@ -1661,9 +1669,8 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
                 );
                 guard.pause().map_err(fail)?;
                 let scripted = matches!(&args.command, Some(Command::Script { .. }));
-                let is_update = words
-                    .iter()
-                    .any(|w| w == "update" || w == "-U" || w == "--update");
+                let is_update = args.update || matches!(&args.command, Some(Command::Update));
+                let before_lines = transcript.lines.len();
                 let succeeded = match run_captured(&current_exe, &words, &mut transcript) {
                     Err(error) => {
                         transcript.push_str(&format!("Error: {error}\n"));
@@ -1671,9 +1678,15 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
                     }
                     Ok(succeeded) => succeeded,
                 };
-                if succeeded && is_update {
+                if succeeded
+                    && is_update
+                    && update_installed(
+                        &transcript.lines[before_lines.min(transcript.lines.len())..],
+                        &transcript.current,
+                    )
+                {
                     transcript.push_str(
-                        "Updated ncell-cli. Please exit and restart interactive mode to use the new version.\n",
+                        "Please exit and restart interactive mode to use the new version.\n",
                     );
                 }
                 if invalidate && (scripted || succeeded) {

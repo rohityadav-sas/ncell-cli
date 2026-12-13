@@ -513,4 +513,23 @@ fn transcript_wraps_long_output_and_preserves_ansi_without_clipping() {
     assert!(wrapped_narrow.len() >= 4);
     transcript.scroll_by(10, 40, 2);
     assert_eq!(transcript.scroll, wrapped_narrow.len() - 2);
+
+    assert!(!update_installed(
+        &[
+            "Checking for updates...".into(),
+            "ncell-cli is already up to date (v0.6.1).".into()
+        ],
+        ""
+    ));
+    assert!(update_installed(
+        &[
+            "Checking for updates...".into(),
+            "Successfully updated to v0.6.2!".into()
+        ],
+        ""
+    ));
+    assert!(update_installed(
+        &[r#"{"latest":"v0.6.2","status":"updated"}"#.into()],
+        ""
+    ));
 }
