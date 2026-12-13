@@ -572,6 +572,10 @@ fn reserved_rows_stay_steady_across_filtering_and_command_submission() {
     // Clipped non-category menus also display scroll pagination in the bottom border.
     let clipped_root = dropdown(&root, 0, "", 0, 80, 8);
     assert!(strip_ansi(clipped_root.last().unwrap()).contains("1–6 of"));
+
+    // Running command output leaves the reserved area empty instead of pulling lines down.
+    assert_eq!(output_view_height(40, 9), 31);
+    assert_eq!(output_view_height(6, 10), 1);
 }
 
 #[test]

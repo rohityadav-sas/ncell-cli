@@ -823,10 +823,15 @@ fn pump(mut pipe: impl io::Read + Send + 'static, sender: mpsc::Sender<String>) 
     });
 }
 
+fn output_view_height(height: usize, reserved: usize) -> usize {
+    height.saturating_sub(reserved).max(1)
+}
+
 /// Paint only the transcript (used while a command is running).
-fn draw_output(transcript: &Transcript) -> io::Result<()> {
+fn draw_output(transcript: &Transcript, reserved: usize) -> io::Result<()> {
     let (columns, height) = view_size();
-    let shown = transcript.visible(columns, height, true);
+    let visible_height = output_view_height(height, reserved);
+    let shown = transcript.visible(columns, visible_height, true);
     let mut frame: Vec<u8> = Vec::with_capacity(4096);
     queue!(
         frame,
@@ -862,6 +867,7 @@ fn run_captured(
     exe: &std::path::Path,
     words: &[String],
     transcript: &mut Transcript,
+    reserved: usize,
 ) -> io::Result<bool> {
     let mut command = std::process::Command::new(exe);
     command
@@ -882,12 +888,12 @@ fn run_captured(
         pump(pipe, sender.clone());
     }
     drop(sender);
-    draw_output(transcript)?;
+    draw_output(transcript, reserved)?;
     loop {
         match receiver.recv_timeout(Duration::from_millis(50)) {
             Ok(chunk) => {
                 transcript.push_str(&chunk);
-                draw_output(transcript)?;
+                draw_output(transcript, reserved)?;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1880,7 +1886,8 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
                 let scripted = matches!(&args.command, Some(Command::Script { .. }));
                 let is_update = args.update || matches!(&args.command, Some(Command::Update));
                 let before_lines = transcript.lines.len();
-                let succeeded = match run_captured(&current_exe, &words, &mut transcript) {
+                let succeeded = match run_captured(&current_exe, &words, &mut transcript, reserved)
+                {
                     Err(error) => {
                         transcript.push_str(&format!("Error: {error}\n"));
                         false
