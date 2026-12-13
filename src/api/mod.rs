@@ -5,11 +5,13 @@ mod commerce;
 mod history;
 mod loyalty;
 pub mod models;
+mod otp_crypto;
 pub mod sim;
 pub use client::Client;
 pub use commerce::{OnlineGiftRequest, config_str};
 pub use history::{CdrQuery, nepal_today_plus_days_check, subscriber_identity};
 pub use loyalty::LoyaltySession;
+pub use otp_crypto::encrypt_otp;
 pub use sim::{DigitalVasDeactivateRequest, PAYG_BLOCK_CODE, SimBlockRequest, UnsubscribeRequest};
 
 mod check_in;

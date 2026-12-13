@@ -134,7 +134,7 @@ impl Client {
                     "deviceId": device_id,
                     "subId": sub_id,
                     "action": "TRAN",
-                    "otp": otp,
+                    "otp": super::otp_crypto::encrypt_otp(otp),
                 },
                 "requestHeader": header,
             }),

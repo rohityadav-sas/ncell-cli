@@ -254,9 +254,9 @@ impl Client {
             .unwrap_or("prepaid")
             .to_ascii_lowercase();
         let paid_level = if subs_level.contains("post") {
-            "Postpaid"
+            "POSTPAID"
         } else {
-            "Prepaid"
+            "PREPAID"
         };
         self.post_accepting(
             "/v1.0/complaintmgt/trouble-ticket",

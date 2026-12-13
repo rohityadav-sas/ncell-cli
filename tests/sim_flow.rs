@@ -197,6 +197,7 @@ fn sim_block_and_centers_flow() {
         .mock("POST", "/v1.0/complaintmgt/trouble-ticket")
         .match_body(Matcher::PartialJson(json!({
             "createTroubleTicketUIRequest": {
+                "subsLevel": "PREPAID",
                 "srid": "SR-42",
                 "serviceTitle": "SIM Block/UnBlock",
                 "serviceContent": "Lost phone",

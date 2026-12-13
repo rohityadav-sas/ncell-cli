@@ -83,11 +83,24 @@ fn saapati_transfer_gift_and_recharge_flows() {
         .mock("POST", "/v1.0/accountmgt/balance-transfer")
         .match_body(Matcher::PartialJson(json!({
             "balanceTransferInfo": {
-                "otpDetails": {"otpState": "OTP_VALIDATE", "otp": "123456"}
+                "otpDetails": {"otpState": "OTP_VALIDATE", "otp": "DtzsVX07zqrilNE7mf/rKw=="}
             }
         })))
         .with_status(200)
         .with_body(json!({"responseHeader": {"responseCode": "00"}}).to_string())
+        .create();
+    let bt_bad_otp_mock = server
+        .mock("POST", "/v1.0/accountmgt/balance-transfer")
+        .match_body(Matcher::PartialJson(json!({
+            "balanceTransferInfo": {
+                "otpDetails": {"otpState": "OTP_VALIDATE", "otp": "E6M91v5S7A/3zJGu1O1pGw=="}
+            }
+        })))
+        .with_status(200)
+        .with_body(
+            json!({"responseHeader": {"responseCode": "00", "responseDescDisplay": "BTF2006"}})
+                .to_string(),
+        )
         .create();
     let req_bal_mock = server
         .mock("POST", "/v1.0/accountmgt/request-for-balance")
@@ -123,6 +136,17 @@ fn saapati_transfer_gift_and_recharge_flows() {
             Some("123456"),
         )
         .unwrap();
+    let err = client
+        .balance_transfer(
+            "9800000000",
+            "tok",
+            "dev-1",
+            "9811111111",
+            "50",
+            Some("654321"),
+        )
+        .unwrap_err();
+    assert!(matches!(err, ncell_cli::error::Error::Api { ref code, .. } if code == "BTF2006"));
     client
         .request_balance("9800000000", "tok", "9811111111", "50")
         .unwrap();
@@ -132,6 +156,7 @@ fn saapati_transfer_gift_and_recharge_flows() {
         .unwrap();
     bt_gen_mock.assert();
     bt_val_mock.assert();
+    bt_bad_otp_mock.assert();
     req_bal_mock.assert();
     reqs_mock.assert();
     cb_mock.assert();
@@ -194,6 +219,7 @@ fn saapati_transfer_gift_and_recharge_flows() {
         .create();
     let online_mock = server
         .mock("POST", "/v1.0/paymentmgt/online-payment/initiate")
+        .match_body(Matcher::Regex(r#""description":"[^"]+""#.into()))
         .with_status(200)
         .with_body(
             json!({"responseHeader": {"responseCode": null}, "paymentUrl": "https://pay.example"})

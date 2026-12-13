@@ -111,7 +111,8 @@ impl Client {
         } else {
             "OTP_GENERATE"
         };
-        self.post_accepting(
+        let encrypted_otp = otp.map(super::otp_crypto::encrypt_otp);
+        let response = self.post_accepting(
             "/v1.0/accountmgt/balance-transfer",
             &json!({
                 "balanceTransferInfo": {
@@ -121,14 +122,21 @@ impl Client {
                     "deviceId": device_id,
                     "otpDetails": {
                         "otpState": otp_state,
-                        "otp": otp.unwrap_or(""),
+                        "otp": encrypted_otp.as_deref().unwrap_or(""),
                     },
                 },
                 "requestHeader": header,
             }),
             Some(token),
             false,
-        )
+        )?;
+        if matches!(
+            response["responseHeader"]["responseDescDisplay"].as_str(),
+            Some("BTF2006" | "OTP2002")
+        ) {
+            return Err(super::client::api_error(200, response));
+        }
+        Ok(response)
     }
 
     pub fn request_balance(
@@ -387,6 +395,7 @@ impl Client {
                 "amount": amount,
                 "offer": {
                     "amount": amount,
+                    "description": format!("Recharge for {target_msisdn}"),
                     "productName": format!("Recharge for {target_msisdn}"),
                 },
                 "requestHeader": request_header(msisdn, "ONLINE_PAYMENT_INITIATE"),
@@ -435,6 +444,7 @@ impl Client {
                 "amount": total_price,
                 "offer": {
                     "amount": total_price,
+                    "description": format!("{product_name} for {}", req.giftee_msisdn),
                     "productName": format!("{product_name} for {}", req.giftee_msisdn),
                 },
                 "giftInfo": gift_info,

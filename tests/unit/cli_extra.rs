@@ -233,7 +233,24 @@ fn service_sr_and_gateway_matchers_work_safely() {
 
     let sr = json!({"srTypeList": [{"srId": "99", "srTypeName": "SIM Block/UnBlock"}]});
     assert_eq!(find_sim_block_sr_id(&sr).unwrap(), "99");
-    assert!(find_sim_block_sr_id(&json!({"srTypeList": []})).is_err());
+    let live_sr = json!({
+        "srTypeInfo": [
+            {"id": 6, "srTypeId": "Complaint", "srTypeName": "Complaint"},
+            {"id": 8, "srTypeId": "SIM Block/UnBlock", "srTypeName": "SIM Block/UnBlock"}
+        ]
+    });
+    assert_eq!(find_sim_block_sr_id(&live_sr).unwrap(), "SIM Block/UnBlock");
+    assert!(find_sim_block_sr_id(&json!({"srTypeInfo": []})).is_err());
+
+    assert_eq!(
+        collapse_ws("One Mall\nNear   Museum "),
+        "One Mall Near Museum"
+    );
+    assert_eq!(format_saapati_amount("1".into(), "GB"), "1 GB");
+    assert_eq!(
+        format_saapati_amount("Unlimited Ncell - Ncell MINS".into(), "MINS"),
+        "Unlimited Ncell - Ncell MINS"
+    );
 
     let gateways = json!({
         "responseData": [{
@@ -325,4 +342,27 @@ fn dry_run_and_script_compatibility_never_trigger_network_or_fail_validation() {
     assert!(confirm_action_with(false, false, || unreachable!(), "no tty", "cancelled").is_err());
     assert!(confirm_action_with(false, true, || Ok("yes\n".into()), "no tty", "cancelled").is_ok());
     assert!(confirm_action_with(false, true, || Ok("no\n".into()), "no tty", "cancelled").is_err());
+
+    let saapati_resp = json!({
+        "loanAmount": [
+            {"id": 1, "amount": "1", "amountUom": "GB", "price": "47", "pricePlanCode": "S5002826"},
+            {"id": 13, "amount": "Unlimited Ncell - Ncell MINS", "amountUom": "MINS", "price": "50"}
+        ]
+    });
+    let loan_list = loan_items(&saapati_resp).unwrap();
+    assert_eq!(loan_list.len(), 2);
+    assert_eq!(
+        format_saapati_amount(
+            first_non_empty(&loan_list[0], &["loanAmount", "amount", "value"]),
+            &first_non_empty(&loan_list[0], &["amountUom"])
+        ),
+        "1 GB"
+    );
+    assert_eq!(
+        format_saapati_amount(
+            first_non_empty(&loan_list[1], &["loanAmount", "amount", "value"]),
+            &first_non_empty(&loan_list[1], &["amountUom"])
+        ),
+        "Unlimited Ncell - Ncell MINS"
+    );
 }

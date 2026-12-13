@@ -56,7 +56,7 @@ fn usage_summary_cdr_otp_with_empty_body_and_history_endpoints() {
         .match_body(Matcher::PartialJson(json!({
             "validateOTPRequest": {
                 "subId": "SUB123",
-                "otp": "654321"
+                "otp": "E6M91v5S7A/3zJGu1O1pGw=="
             }
         })))
         .with_status(200)

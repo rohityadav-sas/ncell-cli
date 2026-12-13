@@ -454,9 +454,17 @@ fn first_non_empty(value: &Value, keys: &[&str]) -> String {
     String::new()
 }
 
+fn collapse_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn print_table(headers: &[&str], rows: &[Vec<String>]) {
+    let clean_rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| row.iter().map(|c| collapse_ws(c)).collect())
+        .collect();
     let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
-    for row in rows {
+    for row in &clean_rows {
         for (i, cell) in row.iter().enumerate() {
             if let Some(w) = widths.get_mut(i) {
                 *w = (*w).max(cell.chars().count());
@@ -481,7 +489,7 @@ fn print_table(headers: &[&str], rows: &[Vec<String>]) {
     println!("{}", format_row(&header_cells));
     let total_width = widths.iter().sum::<usize>() + headers.len().saturating_sub(1) * 2;
     println!("{}", "-".repeat(total_width));
-    for row in rows {
+    for row in &clean_rows {
         println!("{}", format_row(row));
     }
 }
@@ -1085,8 +1093,10 @@ fn find_subscribed_service(services: &Value, needle: &str) -> Result<(Value, boo
 
 fn find_sim_block_sr_id(sr_types: &Value) -> Result<String> {
     let lists = [
+        sr_types["srTypeInfo"].as_array(),
         sr_types["srTypeList"].as_array(),
         sr_types["srTypes"].as_array(),
+        sr_types["querySRTypesResponse"]["srTypeInfo"].as_array(),
         sr_types["querySRTypesResponse"]["srTypeList"].as_array(),
         sr_types["querySRTypesResponse"].as_array(),
         sr_types["data"].as_array(),
@@ -1098,7 +1108,7 @@ fn find_sim_block_sr_id(sr_types: &Value) -> Result<String> {
         );
         let lower = name.to_ascii_lowercase();
         if lower.contains("sim block") || lower.contains("block/unblock") {
-            let id = first_non_empty(item, &["srId", "srid", "srTypeId", "id"]);
+            let id = first_non_empty(item, &["srTypeId", "srId", "srid", "id"]);
             if !id.is_empty() {
                 return Ok(id);
             }
@@ -1281,8 +1291,10 @@ pub(super) fn handle_usage(
             let records = details["transactionDetailResponse"]["transactionDetails"]
                 .as_array()
                 .or_else(|| details["transactionDetailResponse"]["detailList"].as_array())
+                .or_else(|| details["transactionDetailResponse"]["productTypeList"].as_array())
                 .or_else(|| details["transactionDetails"].as_array())
                 .or_else(|| details["detailList"].as_array())
+                .or_else(|| details["productTypeList"].as_array())
                 .cloned()
                 .unwrap_or_default();
             let filtered: Vec<Value> = records
@@ -1293,6 +1305,7 @@ pub(super) fn handle_usage(
                         let kind = first_non_empty(
                             item,
                             &[
+                                "serviceTypeName",
                                 "serviceType",
                                 "usageType",
                                 "transactionType",
@@ -1300,6 +1313,7 @@ pub(super) fn handle_usage(
                                 "type",
                             ],
                         )
+                        .if_empty_then(|| first_non_empty(&item["product"], &["processId", "type"]))
                         .to_ascii_uppercase();
                         match category {
                             CdrCategory::Data => kind.contains("DATA") || kind.contains("GPRS"),
@@ -1328,7 +1342,7 @@ pub(super) fn handle_usage(
                     vec![
                         first_non_empty(
                             item,
-                            &["transactionDate", "dateTime", "startTime", "date"],
+                            &["transactionDate", "dateTime", "startTime", "date", "time"],
                         )
                         .if_empty_then(|| "-".into()),
                         first_non_empty(
@@ -1341,6 +1355,7 @@ pub(super) fn handle_usage(
                                 "type",
                             ],
                         )
+                        .if_empty_then(|| first_non_empty(&item["product"], &["processId", "type"]))
                         .if_empty_then(|| "-".into()),
                         first_non_empty(
                             item,
@@ -1357,9 +1372,14 @@ pub(super) fn handle_usage(
                             .if_empty_then(|| {
                                 first_non_empty(item, &["usage", "duration", "quantity"])
                             })
+                            .if_empty_then(|| display_metric(&item["usage"]))
+                            .if_empty_then(|| first_non_empty(&item["usage"], &["uom", "value"]))
                             .if_empty_then(|| "-".into()),
                         display_metric(&item["amount"])
                             .if_empty_then(|| first_non_empty(item, &["charge", "cost"]))
+                            .if_empty_then(|| {
+                                first_non_empty(&item["usage"], &["amount", "charge"])
+                            })
                             .if_empty_then(|| "-".into()),
                     ]
                 })
@@ -1387,8 +1407,11 @@ pub(super) fn handle_history(
                 script::emit_json(data);
                 return Ok(());
             }
-            let items = data["productSubscriptionHistoryResponse"]["subscriptionHistoryList"]
+            let items = data["productSubscriptionHistoryResponse"]
                 .as_array()
+                .or_else(|| {
+                    data["productSubscriptionHistoryResponse"]["subscriptionHistoryList"].as_array()
+                })
                 .or_else(|| data["subscriptionHistoryList"].as_array())
                 .or_else(|| data["historyList"].as_array())
                 .or_else(|| data["productSubscriptionHistoryResponse"]["historyList"].as_array());
@@ -1400,14 +1423,33 @@ pub(super) fn handle_history(
                 .iter()
                 .map(|item| {
                     vec![
-                        first_non_empty(item, &["subscriptionDate", "date", "createdDate", "time"])
-                            .if_empty_then(|| "-".into()),
+                        first_non_empty(
+                            item,
+                            &[
+                                "subscribedDate",
+                                "consentActivationTime",
+                                "subscriptionDate",
+                                "date",
+                                "createdDate",
+                                "time",
+                            ],
+                        )
+                        .if_empty_then(|| "-".into()),
                         first_non_empty(item, &["productName", "ncellName", "packName", "name"])
                             .if_empty_then(|| "-".into()),
-                        first_non_empty(item, &["price", "amount"]).if_empty_then(|| "-".into()),
+                        first_non_empty(item, &["price", "amount"])
+                            .if_empty_then(|| {
+                                first_non_empty(&item["productOfferingPriceList"][0], &["price"])
+                            })
+                            .if_empty_then(|| "-".into()),
                         first_non_empty(item, &["status", "subscriptionStatus"])
                             .if_empty_then(|| "-".into()),
-                        first_non_empty(item, &["channel", "medium"]).if_empty_then(|| "-".into()),
+                        first_non_empty(item, &["channel", "medium"])
+                            .if_empty_then(|| first_non_empty(&item["subCategory"], &["name"]))
+                            .if_empty_then(|| {
+                                first_non_empty(&item["techInfo"], &["subscriptionCode"])
+                            })
+                            .if_empty_then(|| "-".into()),
                     ]
                 })
                 .collect();
@@ -1421,8 +1463,9 @@ pub(super) fn handle_history(
                 script::emit_json(data);
                 return Ok(());
             }
-            let items = data["queryRechargeLogResponse"]["rechargeLogList"]
+            let items = data["queryRechargeLogResponse"]
                 .as_array()
+                .or_else(|| data["queryRechargeLogResponse"]["rechargeLogList"].as_array())
                 .or_else(|| data["rechargeLogList"].as_array())
                 .or_else(|| data["rechargeHistoryList"].as_array())
                 .or_else(|| data["historyList"].as_array());
@@ -1455,8 +1498,11 @@ pub(super) fn handle_history(
                 script::emit_json(data);
                 return Ok(());
             }
-            let items = data["balanceTransferHistoryResponse"]["balanceTransferHistoryList"]
+            let items = data["balanceTransferHistoryResponse"]
                 .as_array()
+                .or_else(|| {
+                    data["balanceTransferHistoryResponse"]["balanceTransferHistoryList"].as_array()
+                })
                 .or_else(|| data["balanceTransferHistoryList"].as_array())
                 .or_else(|| data["historyList"].as_array());
             let Some(list) = items.filter(|l| !l.is_empty()) else {
@@ -1469,9 +1515,19 @@ pub(super) fn handle_history(
                     vec![
                         first_non_empty(item, &["transferDate", "transactionDate", "date"])
                             .if_empty_then(|| "-".into()),
-                        first_non_empty(item, &["receiver", "receiverMsisdn", "msisdn", "number"])
-                            .if_empty_then(|| "-".into()),
-                        first_non_empty(item, &["amount", "transferAmount"])
+                        first_non_empty(
+                            item,
+                            &[
+                                "transfereeSubNo",
+                                "receiver",
+                                "receiverMsisdn",
+                                "transferorSubNo",
+                                "msisdn",
+                                "number",
+                            ],
+                        )
+                        .if_empty_then(|| "-".into()),
+                        first_non_empty(item, &["transferAmount", "amount"])
                             .if_empty_then(|| "-".into()),
                         first_non_empty(item, &["status", "transferStatus"])
                             .if_empty_then(|| "-".into()),
@@ -1491,7 +1547,8 @@ pub(super) fn handle_history(
             let items = data["missedCallsList"]
                 .as_array()
                 .or_else(|| data["missedCallDetails"].as_array())
-                .or_else(|| data["missedCalls"].as_array());
+                .or_else(|| data["missedCalls"].as_array())
+                .or_else(|| data["list"].as_array());
             let Some(list) = items.filter(|l| !l.is_empty()) else {
                 println!("No missed call alerts.");
                 return Ok(());
@@ -1500,11 +1557,20 @@ pub(super) fn handle_history(
                 .iter()
                 .map(|item| {
                     vec![
-                        first_non_empty(item, &["callingNumber", "callerNumber", "msisdn", "from"])
-                            .if_empty_then(|| "-".into()),
+                        first_non_empty(
+                            item,
+                            &[
+                                "callingParty",
+                                "callingNumber",
+                                "callerNumber",
+                                "msisdn",
+                                "from",
+                            ],
+                        )
+                        .if_empty_then(|| "-".into()),
                         first_non_empty(item, &["missedCallCount", "count"])
                             .if_empty_then(|| "1".into()),
-                        first_non_empty(item, &["lastCalledTime", "callTime", "dateTime", "date"])
+                        first_non_empty(item, &["dateTime", "lastCalledTime", "callTime", "date"])
                             .if_empty_then(|| "-".into()),
                     ]
                 })
@@ -1513,6 +1579,25 @@ pub(super) fn handle_history(
         }
     }
     Ok(())
+}
+
+fn loan_items(data: &Value) -> Option<&Vec<Value>> {
+    data["loanAmount"]
+        .as_array()
+        .or_else(|| data["loanValues"].as_array())
+        .or_else(|| data["loanList"].as_array())
+        .or_else(|| data["values"].as_array())
+        .or_else(|| data["data"].as_array())
+}
+
+fn format_saapati_amount(amt: String, uom: &str) -> String {
+    if amt.is_empty() {
+        "-".into()
+    } else if uom.is_empty() || amt.to_ascii_lowercase().contains(&uom.to_ascii_lowercase()) {
+        amt
+    } else {
+        format!("{amt} {uom}")
+    }
 }
 
 pub(super) fn handle_saapati(
@@ -1535,13 +1620,7 @@ pub(super) fn handle_saapati(
                 script::emit_json(data);
                 return Ok(());
             }
-            let items = data["loanAmount"]
-                .as_array()
-                .or_else(|| data["loanValues"].as_array())
-                .or_else(|| data["loanList"].as_array())
-                .or_else(|| data["values"].as_array())
-                .or_else(|| data["data"].as_array());
-            let Some(list) = items.filter(|l| !l.is_empty()) else {
+            let Some(list) = loan_items(&data).filter(|l| !l.is_empty()) else {
                 println!(
                     "No {} loan options available.",
                     loan_type.as_api_str().to_ascii_lowercase()
@@ -1551,26 +1630,24 @@ pub(super) fn handle_saapati(
             let rows: Vec<Vec<String>> = list
                 .iter()
                 .map(|item| {
+                    if item.is_number() || item.is_string() {
+                        let s = scalar_text(item);
+                        return vec![
+                            s.clone(),
+                            format!("Rs. {s}"),
+                            "-".into(),
+                            "-".into(),
+                            loan_type.as_api_str().into(),
+                        ];
+                    }
                     let amt = first_non_empty(item, &["loanAmount", "amount", "value"]);
                     let amt_uom = first_non_empty(item, &["amountUom"]);
-                    let amount_col = if amt.is_empty() {
-                        "-".into()
-                    } else if amt_uom.is_empty() {
-                        amt
-                    } else {
-                        format!("{amt} {amt_uom}")
-                    };
+                    let amount_col = format_saapati_amount(amt, &amt_uom);
                     let price =
                         first_non_empty(item, &["price", "serviceFee", "serviceCharge", "fee"]);
                     let val = first_non_empty(item, &["validity"]);
                     let val_uom = first_non_empty(item, &["validityUom"]);
-                    let validity_col = if val.is_empty() {
-                        "-".into()
-                    } else if val_uom.is_empty() {
-                        val
-                    } else {
-                        format!("{val} {val_uom}")
-                    };
+                    let validity_col = format_saapati_amount(val, &val_uom);
                     vec![
                         first_non_empty(item, &["id", "loanId"]).if_empty_then(|| "-".into()),
                         amount_col,
@@ -1580,8 +1657,11 @@ pub(super) fn handle_saapati(
                             format!("Rs. {price}")
                         },
                         validity_col,
-                        first_non_empty(item, &["title", "description", "loanCategory"])
-                            .if_empty_then(|| "-".into()),
+                        first_non_empty(
+                            item,
+                            &["title", "description", "loanCategory", "pricePlanCode"],
+                        )
+                        .if_empty_then(|| "-".into()),
                     ]
                 })
                 .collect();
@@ -1599,30 +1679,50 @@ pub(super) fn handle_saapati(
             }
             let client = runtime.client()?;
             let cat_str = category.as_api_str();
-            let resolved_amount = if category == LoanType::Balance
+            let (resolved_amount, display_label) = if category == LoanType::Balance
                 && trimmed.chars().all(|c| c.is_ascii_digit() || c == '.')
             {
-                parse_positive_amount(trimmed)?
+                let amt = parse_positive_amount(trimmed)?;
+                let label = format!("Rs. {amt}");
+                (amt, label)
             } else {
                 let options = authenticated(client.clone(), |client, account, _| {
                     client.loan_options(&account.msisdn, &account.access_token, cat_str)
                 })?;
-                let items = options["loanAmount"]
-                    .as_array()
-                    .or_else(|| options["loanValues"].as_array())
-                    .or_else(|| options["loanList"].as_array())
-                    .or_else(|| options["values"].as_array())
-                    .or_else(|| options["data"].as_array())
-                    .ok_or(Error::InvalidResponse)?;
+                let items = loan_items(&options).ok_or(Error::InvalidResponse)?;
                 items
                     .iter()
-                    .find(|item| {
-                        first_non_empty(item, &["id", "loanId"]) == trimmed
-                            || first_non_empty(item, &["price", "loanAmount", "amount", "value"])
-                                == trimmed
+                    .find_map(|item| {
+                        if item.is_number() || item.is_string() {
+                            let s = scalar_text(item);
+                            return (s == trimmed).then(|| (s.clone(), format!("Rs. {s}")));
+                        }
+                        let matched = [
+                            "id",
+                            "loanId",
+                            "loanAmount",
+                            "amount",
+                            "value",
+                            "pricePlanCode",
+                            "price",
+                        ]
+                        .into_iter()
+                        .any(|k| {
+                            let v = scalar_text(&item[k]);
+                            !v.is_empty() && v.eq_ignore_ascii_case(trimmed)
+                        });
+                        if !matched {
+                            return None;
+                        }
+                        let resolved = first_non_empty(item, &["loanAmount", "amount", "value"])
+                            .if_empty_then(|| first_non_empty(item, &["price"]));
+                        if resolved.is_empty() {
+                            return None;
+                        }
+                        let uom = first_non_empty(item, &["amountUom"]);
+                        let label = format_saapati_amount(resolved.clone(), &uom);
+                        Some((resolved, label))
                     })
-                    .map(|item| first_non_empty(item, &["price", "loanAmount", "amount", "value"]))
-                    .filter(|s| !s.is_empty())
                     .ok_or(Error::InvalidInput("Loan option ID not found"))?
             };
             if dry_run {
@@ -1634,12 +1734,12 @@ pub(super) fn handle_saapati(
                         "amount": resolved_amount,
                         "category": cat_str,
                     }),
-                    format!("Would apply for Rs. {resolved_amount} {cat_str} Saapati loan."),
+                    format!("Would apply for {display_label} {cat_str} Saapati loan."),
                 );
                 return Ok(());
             }
             confirm_action(
-                &format!("Apply for {cat_str} Saapati loan of {resolved_amount}? [y/N] "),
+                &format!("Apply for {cat_str} Saapati loan ({display_label})? [y/N] "),
                 yes,
                 "Refusing to apply for a loan without --yes in non-interactive mode",
                 "Loan application cancelled",
@@ -1655,7 +1755,7 @@ pub(super) fn handle_saapati(
             output(
                 json_out,
                 response,
-                format!("Saapati {cat_str} loan applied for {resolved_amount}."),
+                format!("Saapati {cat_str} loan applied for {display_label}."),
             );
         }
     }
@@ -1815,14 +1915,23 @@ pub(super) fn handle_transfer(
                             .if_empty_then(|| "-".into()),
                         first_non_empty(
                             item,
-                            &["requestFrom", "requesterMsisdn", "msisdn", "from"],
+                            &[
+                                "requestedBy",
+                                "requestFrom",
+                                "requesterMsisdn",
+                                "msisdn",
+                                "from",
+                            ],
                         )
                         .if_empty_then(|| "-".into()),
-                        first_non_empty(item, &["amount", "requestAmount"])
+                        first_non_empty(item, &["requestedAmount", "amount", "requestAmount"])
                             .if_empty_then(|| "-".into()),
                         first_non_empty(item, &["status"]).if_empty_then(|| "-".into()),
-                        first_non_empty(item, &["requestDate", "createdDate", "date"])
-                            .if_empty_then(|| "-".into()),
+                        first_non_empty(
+                            item,
+                            &["requestedDate", "requestDate", "createdDate", "date"],
+                        )
+                        .if_empty_then(|| "-".into()),
                     ]
                 })
                 .collect();
@@ -2088,8 +2197,9 @@ pub(super) fn handle_gift(
                 script::emit_json(data);
                 return Ok(());
             }
-            let items = data["voucherList"]
+            let items = data["products"]
                 .as_array()
+                .or_else(|| data["voucherList"].as_array())
                 .or_else(|| data["vouchers"].as_array())
                 .or_else(|| data["receivedVouchers"].as_array());
             let Some(list) = items.filter(|l| !l.is_empty()) else {
@@ -2104,8 +2214,9 @@ pub(super) fn handle_gift(
                             .if_empty_then(|| "-".into()),
                         first_non_empty(item, &["productName", "name", "voucherName"])
                             .if_empty_then(|| "-".into()),
-                        first_non_empty(item, &["status"]).if_empty_then(|| "-".into()),
-                        first_non_empty(item, &["expiryDate", "validTill"])
+                        first_non_empty(item, &["status", "gifterName"])
+                            .if_empty_then(|| "-".into()),
+                        first_non_empty(item, &["voucherExpiry", "expiryDate", "validTill"])
                             .if_empty_then(|| "-".into()),
                     ]
                 })
@@ -2188,8 +2299,11 @@ pub(super) fn handle_gift(
                 .iter()
                 .map(|item| {
                     vec![
-                        first_non_empty(item, &["date", "giftDate", "createdDate"])
-                            .if_empty_then(|| "-".into()),
+                        first_non_empty(
+                            item,
+                            &["purchasedDate", "date", "giftDate", "createdDate"],
+                        )
+                        .if_empty_then(|| "-".into()),
                         first_non_empty(item, &["productName", "name", "packName"])
                             .if_empty_then(|| "-".into()),
                         first_non_empty(item, &["gifteeMsisdn", "gifterMsisdn", "msisdn"])
@@ -2554,7 +2668,7 @@ pub(super) fn handle_rewardz(
             print_kv_group(&[
                 (
                     "Tier",
-                    first_non_empty(&card, &["loyaltyTier", "tierName", "tier"])
+                    first_non_empty(&card, &["loyalty", "loyaltyTier", "tierName", "tier"])
                         .if_empty_then(|| {
                             first_non_empty(&member["currentTier"], &["tierName", "name"])
                         })
@@ -2583,8 +2697,9 @@ pub(super) fn handle_rewardz(
                 (
                     "Status",
                     first_non_empty(&card, &["loyaltyStatus", "status"])
-                        .if_empty_then(|| first_non_empty(member, &["status", "enrollmentDate"])),
+                        .if_empty_then(|| first_non_empty(member, &["status"])),
                 ),
+                ("Enrolled", first_non_empty(member, &["enrollmentDate"])),
             ]);
             let tier_desc = first_non_empty(&member["currentTier"], &["tierDescription"]);
             if !tier_desc.is_empty() {
