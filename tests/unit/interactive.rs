@@ -625,3 +625,98 @@ fn missing_or_invalid_arguments_block_enter_and_list_required_arguments() {
         );
     }
 }
+
+fn strip_terminal_escapes(input: &str) -> String {
+    let mut out = String::new();
+    let mut index = 0;
+    while index < input.len() {
+        let rest = &input[index..];
+        if let Some(seq_len) = osc_sequence_len(rest) {
+            index += seq_len;
+            continue;
+        }
+        if rest.starts_with("\x1b[") {
+            let mut end = 2;
+            while end < rest.len() {
+                let b = rest.as_bytes()[end];
+                end += 1;
+                if (b'@'..=b'~').contains(&b) {
+                    break;
+                }
+            }
+            index += end;
+            continue;
+        }
+        let ch = rest.chars().next().expect("non-empty");
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
+#[test]
+fn wrapped_urls_preserve_full_osc8_hyperlink_across_all_rows() {
+    let full_url = "https://pgw.ncell.com.np/PaymentMiddleWare/Payment?transactionPin=220b9102-eb1d-4bd3-bd68-7f8cfdf3b510";
+    let mut transcript = Transcript::default();
+    transcript.push_str(&format!("Payment URL: {full_url}\n"));
+
+    let rows = transcript.wrapped_lines(87, false);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|(_, used)| *used <= 87));
+
+    let expected_open = format!("\x1b]8;;{full_url}\x1b\\");
+    for (row, _) in &rows {
+        assert!(
+            row.contains(&expected_open),
+            "row `{row:?}` missing full OSC 8 opener `{expected_open:?}`"
+        );
+        assert!(
+            row.ends_with("\x1b]8;;\x1b\\"),
+            "row `{row:?}` did not close OSC 8 cleanly"
+        );
+    }
+    let plain: String = rows
+        .iter()
+        .map(|(row, _)| strip_terminal_escapes(row))
+        .collect();
+    assert_eq!(plain, format!("Payment URL: {full_url}"));
+}
+
+#[test]
+fn wrap_ansi_and_link_urls_handle_word_wraps_punctuation_and_existing_links() {
+    let multiword = "\x1b]8;;https://example.com/pay\x1b\\Click here to open the complete payment gateway page\x1b]8;;\x1b\\";
+    let rows = wrap_ansi(multiword, 30);
+    assert!(rows.len() >= 2);
+    assert!(rows.iter().all(|(_, used)| *used <= 30));
+    for (row, _) in &rows {
+        assert!(row.contains("\x1b]8;;https://example.com/pay\x1b\\"));
+        assert!(row.ends_with("\x1b]8;;\x1b\\"));
+    }
+
+    assert_eq!(
+        link_urls("See (https://example.com/a(1)/b).").as_ref(),
+        "See (\x1b]8;;https://example.com/a(1)/b\x1b\\https://example.com/a(1)/b\x1b]8;;\x1b\\)."
+    );
+    assert_eq!(
+        link_urls("prefix_https://example.com").as_ref(),
+        "prefix_https://example.com"
+    );
+    let already_linked = "\x1b]8;;https://example.com\x1b\\https://example.com\x1b]8;;\x1b\\";
+    assert_eq!(link_urls(already_linked).as_ref(), already_linked);
+
+    let colored = "\x1b[32mhttps://example.com/path/to/checkout\x1b[0m";
+    let colored_rows = wrap_ansi(&link_urls(colored), 22);
+    assert_eq!(colored_rows.len(), 2);
+    assert!(
+        colored_rows[1]
+            .0
+            .starts_with("\x1b[32m\x1b]8;;https://example.com/path/to/checkout\x1b\\")
+    );
+    assert_eq!(
+        colored_rows
+            .iter()
+            .map(|(row, _)| strip_terminal_escapes(row))
+            .collect::<String>(),
+        "https://example.com/path/to/checkout"
+    );
+}

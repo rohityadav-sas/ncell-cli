@@ -22,6 +22,7 @@ use ncell_cli::{
     session::{FileStore, SessionStore},
 };
 use std::{
+    borrow::Cow,
     cell::Cell,
     io::{self, IsTerminal, Write},
     process::Stdio,
@@ -463,10 +464,12 @@ impl Transcript {
     fn wrapped_lines(&self, columns: usize, running: bool) -> Vec<(String, usize)> {
         let mut all = Vec::new();
         for line in &self.lines {
-            all.extend(wrap_ansi(line, columns));
+            let linked = link_urls(line);
+            all.extend(wrap_ansi(&linked, columns));
         }
         if running || !self.current.is_empty() {
-            all.extend(wrap_ansi(&self.current, columns));
+            let linked = link_urls(&self.current);
+            all.extend(wrap_ansi(&linked, columns));
         }
         all
     }
@@ -531,6 +534,161 @@ fn banner() -> String {
 }
 
 /// Word/cell-wrap a line within `available` terminal columns while preserving ANSI SGR styling.
+fn osc_sequence_len(rest: &str) -> Option<usize> {
+    if !rest.starts_with("\x1b]") {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut index = 2;
+    while index < bytes.len() {
+        if bytes[index] == 0x07 {
+            return Some(index + 1);
+        }
+        if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
+            return Some(index + 2);
+        }
+        index += 1;
+    }
+    Some(bytes.len())
+}
+
+fn osc8_uri(sequence: &str) -> Option<&str> {
+    let body = sequence.strip_prefix("\x1b]8;")?;
+    let body = body
+        .strip_suffix("\x1b\\")
+        .or_else(|| body.strip_suffix('\x07'))?;
+    let (_, uri) = body.split_once(';')?;
+    Some(uri)
+}
+
+fn is_url_boundary(text: &str, index: usize) -> bool {
+    index == 0 || {
+        let prev = text.as_bytes()[index - 1];
+        !(prev.is_ascii_alphanumeric() || prev == b'_')
+    }
+}
+
+fn url_scheme_len(rest: &str) -> Option<usize> {
+    if rest.starts_with("https://") {
+        Some(8)
+    } else if rest.starts_with("http://") {
+        Some(7)
+    } else {
+        None
+    }
+}
+
+fn scan_url_len(rest: &str, scheme_len: usize) -> Option<usize> {
+    let mut end = scheme_len;
+    for (offset, ch) in rest[scheme_len..].char_indices() {
+        if ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
+            break;
+        }
+        end = scheme_len + offset + ch.len_utf8();
+    }
+    let mut candidate = &rest[..end];
+    while let Some(last) = candidate.chars().last() {
+        let trim_punct = matches!(last, '.' | ',' | ';' | ':' | '!' | '?')
+            || (last == ')'
+                && candidate.bytes().filter(|&b| b == b')').count()
+                    > candidate.bytes().filter(|&b| b == b'(').count())
+            || (last == ']'
+                && candidate.bytes().filter(|&b| b == b']').count()
+                    > candidate.bytes().filter(|&b| b == b'[').count());
+        if !trim_punct {
+            break;
+        }
+        candidate = &candidate[..candidate.len() - last.len_utf8()];
+    }
+    (candidate.len() > scheme_len).then_some(candidate.len())
+}
+
+/// Wraps plain HTTP/HTTPS URLs in OSC 8 hyperlinks so interactive row
+/// wrapping preserves the complete target URL on every wrapped segment.
+fn link_urls(text: &str) -> Cow<'_, str> {
+    if !text.contains("http://") && !text.contains("https://") {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut index = 0;
+    let mut in_osc8 = false;
+    let mut after_escape = false;
+    while index < text.len() {
+        let rest = &text[index..];
+        if rest.starts_with('\x1b') {
+            if let Some(seq_len) = osc_sequence_len(rest) {
+                let seq = &rest[..seq_len];
+                if let Some(uri) = osc8_uri(seq) {
+                    in_osc8 = !uri.is_empty();
+                }
+                out.push_str(seq);
+                index += seq_len;
+                after_escape = true;
+                continue;
+            }
+            if rest.starts_with("\x1b[") {
+                let mut end = 2;
+                while end < rest.len() {
+                    let b = rest.as_bytes()[end];
+                    end += 1;
+                    if (b'@'..=b'~').contains(&b) {
+                        break;
+                    }
+                }
+                out.push_str(&rest[..end]);
+                index += end;
+                after_escape = true;
+                continue;
+            }
+        }
+        if !in_osc8
+            && (after_escape || is_url_boundary(text, index))
+            && let Some(scheme_len) = url_scheme_len(rest)
+            && let Some(url_len) = scan_url_len(rest, scheme_len)
+        {
+            let url = &rest[..url_len];
+            out.push_str("\x1b]8;;");
+            out.push_str(url);
+            out.push_str("\x1b\\");
+            out.push_str(url);
+            out.push_str("\x1b]8;;\x1b\\");
+            index += url_len;
+            after_escape = false;
+            continue;
+        }
+        let ch = rest.chars().next().expect("non-empty slice");
+        out.push(ch);
+        index += ch.len_utf8();
+        after_escape = false;
+    }
+    Cow::Owned(out)
+}
+
+fn close_row_sequences(out: &mut String, has_osc: bool, has_sgr: bool) {
+    if has_osc {
+        out.push_str("\x1b]8;;\x1b\\");
+    }
+    if has_sgr {
+        out.push_str("\x1b[0m");
+    }
+}
+
+fn reopen_row_sequences(active_sgr: &str, active_osc: Option<&str>) -> String {
+    let mut out = active_sgr.to_owned();
+    if let Some(osc) = active_osc {
+        out.push_str(osc);
+    }
+    out
+}
+
+struct WrapBreak<'a> {
+    out_len: usize,
+    next_chars: std::iter::Peekable<std::str::Chars<'a>>,
+    used: usize,
+    sgr: String,
+    osc: Option<String>,
+}
+
 fn wrap_ansi(line: &str, available: usize) -> Vec<(String, usize)> {
     if available == 0 {
         return vec![(String::new(), 0)];
@@ -539,78 +697,100 @@ fn wrap_ansi(line: &str, available: usize) -> Vec<(String, usize)> {
     let mut out = String::new();
     let mut used = 0usize;
     let mut active_sgr = String::new();
+    let mut active_osc: Option<String> = None;
     let mut row_has_sgr = false;
     let mut has_non_space = false;
-    // Candidate word break: (out_byte_len_before_space, chars_iter_after_space, used_before_space, sgr_at_space)
-    let mut break_point: Option<(
-        usize,
-        std::iter::Peekable<std::str::Chars<'_>>,
-        usize,
-        String,
-    )> = None;
+    let mut break_point: Option<WrapBreak<'_>> = None;
     let mut chars = line.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                let mut sequence = String::from("\x1b[");
-                for next in chars.by_ref() {
-                    sequence.push(next);
-                    if ('@'..='~').contains(&next) {
-                        break;
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    let mut sequence = String::from("\x1b[");
+                    for next in chars.by_ref() {
+                        sequence.push(next);
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                    if sequence.ends_with('m') {
+                        if sequence == "\x1b[0m" || sequence == "\x1b[m" {
+                            active_sgr.clear();
+                        } else {
+                            active_sgr.push_str(&sequence);
+                        }
+                        out.push_str(&sequence);
+                        row_has_sgr = true;
                     }
                 }
-                if sequence.ends_with('m') {
-                    if sequence == "\x1b[0m" || sequence == "\x1b[m" {
-                        active_sgr.clear();
-                    } else {
-                        active_sgr.push_str(&sequence);
+                Some(']') => {
+                    chars.next();
+                    let mut sequence = String::from("\x1b]");
+                    while let Some(next) = chars.next() {
+                        sequence.push(next);
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            sequence.push('\\');
+                            break;
+                        }
+                    }
+                    if let Some(uri) = osc8_uri(&sequence) {
+                        if uri.is_empty() {
+                            active_osc = None;
+                        } else {
+                            active_osc = Some(sequence.clone());
+                        }
                     }
                     out.push_str(&sequence);
-                    row_has_sgr = true;
                 }
+                _ => {}
             }
             continue;
         }
         let cells = ch.width().unwrap_or(0);
         if used + cells > available && used > 0 {
-            if let Some((out_len, next_chars, next_used, break_sgr)) = break_point.take()
-                && next_used >= available / 2
+            if let Some(bp) = break_point.take()
+                && bp.used >= available / 2
             {
-                out.truncate(out_len);
-                if row_has_sgr {
-                    out.push_str("\x1b[0m");
-                }
-                rows.push((std::mem::take(&mut out), next_used));
-                active_sgr = break_sgr;
-                out = active_sgr.clone();
+                out.truncate(bp.out_len);
+                close_row_sequences(&mut out, bp.osc.is_some(), row_has_sgr);
+                rows.push((std::mem::take(&mut out), bp.used));
+                active_sgr = bp.sgr;
+                active_osc = bp.osc;
+                out = reopen_row_sequences(&active_sgr, active_osc.as_deref());
                 row_has_sgr = !active_sgr.is_empty();
                 used = 0;
                 has_non_space = false;
-                chars = next_chars;
+                chars = bp.next_chars;
                 continue;
             }
-            if row_has_sgr {
-                out.push_str("\x1b[0m");
-            }
+            close_row_sequences(&mut out, active_osc.is_some(), row_has_sgr);
             rows.push((std::mem::take(&mut out), used));
-            out = active_sgr.clone();
+            out = reopen_row_sequences(&active_sgr, active_osc.as_deref());
             row_has_sgr = !active_sgr.is_empty();
             used = 0;
             has_non_space = false;
             break_point = None;
         }
         if ch == ' ' && has_non_space {
-            break_point = Some((out.len(), chars.clone(), used, active_sgr.clone()));
+            break_point = Some(WrapBreak {
+                out_len: out.len(),
+                next_chars: chars.clone(),
+                used,
+                sgr: active_sgr.clone(),
+                osc: active_osc.clone(),
+            });
         } else if ch != ' ' && cells > 0 {
             has_non_space = true;
         }
         used += cells;
         out.push(ch);
     }
-    if row_has_sgr {
-        out.push_str("\x1b[0m");
-    }
+    close_row_sequences(&mut out, active_osc.is_some(), row_has_sgr);
     rows.push((out, used));
     rows
 }
