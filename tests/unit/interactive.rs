@@ -474,3 +474,43 @@ fn new_command_and_option_descriptions_fit_without_clipping_at_80_columns() {
         }
     }
 }
+
+#[test]
+fn transcript_wraps_long_output_and_preserves_ansi_without_clipping() {
+    let notice = "Spend Rs. 50 or more on eligible Ncell services within the last 30 days to become eligible for the Loyalty Program and start earning points to redeem rewards.";
+    let wrapped = wrap_ansi(notice, 75);
+    assert!(wrapped.len() >= 2);
+    assert!(wrapped.iter().all(|(_, used)| *used <= 75));
+    let rejoined: String = wrapped
+        .iter()
+        .map(|(line, _)| strip_ansi(line))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(rejoined, notice);
+
+    // Colored continuation lines preserve active ANSI SGR codes across wrapped rows.
+    let colored = "\x1b[38;5;79mFirst part of a very long colored status line that definitely wraps cleanly onto a second visual row\x1b[0m";
+    let colored_rows = wrap_ansi(colored, 45);
+    assert!(colored_rows.len() >= 2);
+    assert!(colored_rows[1].0.starts_with("\x1b[38;5;79m"));
+    assert!(colored_rows.iter().all(|(_, used)| *used <= 45));
+
+    // Continuous separators or URLs wrap by display width without dropping characters.
+    let url = "https://example.com/very/long/path/that/must/never/be/truncated/at/terminal/edge";
+    let url_rows = wrap_ansi(url, 32);
+    assert_eq!(
+        url_rows
+            .iter()
+            .map(|(l, _)| strip_ansi(l))
+            .collect::<String>(),
+        url
+    );
+
+    // Transcript::scroll_by respects wrapped line count on narrow viewports.
+    let mut transcript = Transcript::default();
+    transcript.push_str(&format!("{notice}\n"));
+    let wrapped_narrow = transcript.wrapped_lines(40, false);
+    assert!(wrapped_narrow.len() >= 4);
+    transcript.scroll_by(10, 40, 2);
+    assert_eq!(transcript.scroll, wrapped_narrow.len() - 2);
+}

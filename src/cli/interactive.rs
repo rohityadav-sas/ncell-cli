@@ -460,18 +460,26 @@ impl Transcript {
             self.lines.drain(..extra);
         }
     }
-    fn visible(&self, rows: usize, running: bool) -> Vec<&str> {
-        let mut all: Vec<&str> = self.lines.iter().map(String::as_str).collect();
-        if running || !self.current.is_empty() {
-            all.push(&self.current);
+    fn wrapped_lines(&self, columns: usize, running: bool) -> Vec<(String, usize)> {
+        let mut all = Vec::new();
+        for line in &self.lines {
+            all.extend(wrap_ansi(line, columns));
         }
+        if running || !self.current.is_empty() {
+            all.extend(wrap_ansi(&self.current, columns));
+        }
+        all
+    }
+    fn visible(&self, columns: usize, rows: usize, running: bool) -> Vec<(String, usize)> {
+        let all = self.wrapped_lines(columns, running);
         let end = all
             .len()
             .saturating_sub(self.scroll.min(all.len().saturating_sub(rows)));
         all[end.saturating_sub(rows)..end].to_vec()
     }
-    fn scroll_by(&mut self, delta: isize, height: usize) {
-        let total = self.lines.len() + usize::from(!self.current.is_empty()) + self.chrome.get();
+    fn scroll_by(&mut self, delta: isize, columns: usize, height: usize) {
+        let wrapped = self.wrapped_lines(columns, false).len();
+        let total = wrapped + self.chrome.get();
         let max = total.saturating_sub(height);
         self.scroll = self.scroll.saturating_add_signed(delta).min(max);
     }
@@ -508,8 +516,12 @@ impl ScrollRate {
     }
 }
 
-fn view_height() -> usize {
-    usize::from(terminal::size().unwrap_or((80, 24)).1).max(1)
+fn view_size() -> (usize, usize) {
+    let (columns, height) = terminal::size().unwrap_or((80, 24));
+    (
+        usize::from(columns).saturating_sub(1).max(1),
+        usize::from(height).max(1),
+    )
 }
 fn banner() -> String {
     format!(
@@ -518,10 +530,24 @@ fn banner() -> String {
     )
 }
 
-/// Clip to `available` cells, keeping only color (SGR) sequences.
-fn clip_ansi(line: &str, available: usize) -> (String, usize) {
+/// Word/cell-wrap a line within `available` terminal columns while preserving ANSI SGR styling.
+fn wrap_ansi(line: &str, available: usize) -> Vec<(String, usize)> {
+    if available == 0 {
+        return vec![(String::new(), 0)];
+    }
+    let mut rows: Vec<(String, usize)> = Vec::new();
     let mut out = String::new();
-    let mut used = 0;
+    let mut used = 0usize;
+    let mut active_sgr = String::new();
+    let mut row_has_sgr = false;
+    let mut has_non_space = false;
+    // Candidate word break: (out_byte_len_before_space, chars_iter_after_space, used_before_space, sgr_at_space)
+    let mut break_point: Option<(
+        usize,
+        std::iter::Peekable<std::str::Chars<'_>>,
+        usize,
+        String,
+    )> = None;
     let mut chars = line.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\x1b' {
@@ -535,20 +561,58 @@ fn clip_ansi(line: &str, available: usize) -> (String, usize) {
                     }
                 }
                 if sequence.ends_with('m') {
+                    if sequence == "\x1b[0m" || sequence == "\x1b[m" {
+                        active_sgr.clear();
+                    } else {
+                        active_sgr.push_str(&sequence);
+                    }
                     out.push_str(&sequence);
+                    row_has_sgr = true;
                 }
             }
             continue;
         }
         let cells = ch.width().unwrap_or(0);
-        if used + cells > available {
-            break;
+        if used + cells > available && used > 0 {
+            if let Some((out_len, next_chars, next_used, break_sgr)) = break_point.take()
+                && next_used >= available / 2
+            {
+                out.truncate(out_len);
+                if row_has_sgr {
+                    out.push_str("\x1b[0m");
+                }
+                rows.push((std::mem::take(&mut out), next_used));
+                active_sgr = break_sgr;
+                out = active_sgr.clone();
+                row_has_sgr = !active_sgr.is_empty();
+                used = 0;
+                has_non_space = false;
+                chars = next_chars;
+                continue;
+            }
+            if row_has_sgr {
+                out.push_str("\x1b[0m");
+            }
+            rows.push((std::mem::take(&mut out), used));
+            out = active_sgr.clone();
+            row_has_sgr = !active_sgr.is_empty();
+            used = 0;
+            has_non_space = false;
+            break_point = None;
+        }
+        if ch == ' ' && has_non_space {
+            break_point = Some((out.len(), chars.clone(), used, active_sgr.clone()));
+        } else if ch != ' ' && cells > 0 {
+            has_non_space = true;
         }
         used += cells;
         out.push(ch);
     }
-    out.push_str("\x1b[0m");
-    (out, used)
+    if row_has_sgr {
+        out.push_str("\x1b[0m");
+    }
+    rows.push((out, used));
+    rows
 }
 
 fn pump(mut pipe: impl io::Read + Send + 'static, sender: mpsc::Sender<String>) {
@@ -581,9 +645,8 @@ fn pump(mut pipe: impl io::Read + Send + 'static, sender: mpsc::Sender<String>) 
 
 /// Paint only the transcript (used while a command is running).
 fn draw_output(transcript: &Transcript) -> io::Result<()> {
-    let (columns, height) = terminal::size().unwrap_or((80, 24));
-    let (columns, height) = (usize::from(columns), usize::from(height).max(1));
-    let shown = transcript.visible(height, true);
+    let (columns, height) = view_size();
+    let shown = transcript.visible(columns, height, true);
     let mut frame: Vec<u8> = Vec::with_capacity(4096);
     queue!(
         frame,
@@ -593,11 +656,10 @@ fn draw_output(transcript: &Transcript) -> io::Result<()> {
         Clear(ClearType::All)
     )?;
     let mut cursor = 0;
-    for (row, line) in shown.iter().enumerate() {
-        let (text, used) = clip_ansi(line, columns);
+    for (row, (text, used)) in shown.iter().enumerate() {
         queue!(frame, MoveTo(0, row as u16))?;
         write!(frame, "{text}")?;
-        cursor = used;
+        cursor = *used;
     }
     queue!(
         frame,
@@ -1279,14 +1341,13 @@ fn draw(
     let (offset, displayed) = viewport(&editor.input, editor.cursor, available);
     let mut hints = Vec::new();
     if let Some(hint) = &completion.hint {
-        hints.push(format!(
-            "{}{}",
-            " ".repeat(prompt_width),
-            paint(
-                if completion.sort_hint { MUTED } else { TEAL },
-                &clipped(hint, available)
-            )
-        ));
+        for part in wrap_notice(hint, available) {
+            hints.push(format!(
+                "{}{}",
+                " ".repeat(prompt_width),
+                paint(if completion.sort_hint { MUTED } else { TEAL }, &part)
+            ));
+        }
     }
     let mut panel = completion.clone();
     if panel.needs_categories || panel.needs_packs {
@@ -1305,11 +1366,13 @@ fn draw(
         };
     }
     if let Some(message) = &editor.message {
-        hints.push(format!(
-            "{}{}",
-            " ".repeat(prompt_width),
-            paint("232;179;115", &clipped(message, available))
-        ));
+        for part in wrap_notice(message, available) {
+            hints.push(format!(
+                "{}{}",
+                " ".repeat(prompt_width),
+                paint("232;179;115", &part)
+            ));
+        }
     }
     hints.truncate(height.saturating_sub(2));
     let mut rows = dropdown(
@@ -1337,13 +1400,14 @@ fn draw(
         }
     );
     // Transcript, prompt and dropdown form one scrollable column of lines.
-    let mut content: Vec<&str> = transcript.lines.iter().map(String::as_str).collect();
-    if !transcript.current.is_empty() {
-        content.push(&transcript.current);
-    }
+    let mut content: Vec<String> = transcript
+        .wrapped_lines(columns, false)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect();
     let prompt_index = content.len();
-    content.push(&prompt_line);
-    content.extend(rows.iter().map(String::as_str));
+    content.push(prompt_line);
+    content.extend(rows);
     let total = content.len();
     transcript.chrome.set(total - prompt_index);
     let end = total - transcript.scroll.min(total.saturating_sub(height));
@@ -1359,7 +1423,7 @@ fn draw(
     )?;
     for (row, line) in content[start..end].iter().enumerate() {
         queue!(frame, MoveTo(0, row as u16))?;
-        write!(frame, "{}", clip_ansi(line, full_width).0)?;
+        write!(frame, "{line}")?;
     }
     // Show the cursor only while the prompt is on screen.
     if (start..end).contains(&prompt_index) {
@@ -1501,14 +1565,16 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
         dirty = true;
         let action = match event {
             Event::Key(key) if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) => {
-                let page = view_height().saturating_sub(2).max(1) as isize;
+                let (cols, height) = view_size();
+                let page = height.saturating_sub(2).max(1) as isize;
                 transcript.scroll_by(
                     if key.code == KeyCode::PageUp {
                         page
                     } else {
                         -page
                     },
-                    view_height(),
+                    cols,
+                    height,
                 );
                 Action::Continue
             }
@@ -1520,7 +1586,8 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
                 };
                 let applied = scroll_rate.grant(delta, Instant::now());
                 if applied != 0 {
-                    transcript.scroll_by(applied, view_height());
+                    let (cols, height) = view_size();
+                    transcript.scroll_by(applied, cols, height);
                 } else {
                     // Fully rate-limited: nothing changed, skip the repaint.
                     dirty = false;

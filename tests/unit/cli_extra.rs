@@ -365,4 +365,36 @@ fn dry_run_and_script_compatibility_never_trigger_network_or_fail_validation() {
         ),
         "Unlimited Ncell - Ncell MINS"
     );
+
+    let wrapped_info = format_wrapped_prefixed(
+        "  Info: ",
+        "You are in BRONZE Tier!\nYour SILVER tier gives lower points.\nSpend more to reach SILVER.",
+        Some(50),
+    );
+    assert!(wrapped_info.len() >= 2);
+    assert!(wrapped_info[0].starts_with("  Info: "));
+    assert!(wrapped_info[1].starts_with("        "));
+    assert!(wrapped_info.iter().all(|line| line.chars().count() <= 50));
+
+    let gift_rows = vec![vec![
+        "68".into(),
+        "RS 22 Day Unlimited Voice".into(),
+        "Rs. 22.0".into(),
+        "Instant".into(),
+        "Gift unlimited calls within Ncell network and 100 SMS valid for 1 day".into(),
+    ]];
+    let wrapped_table = format_table_lines(
+        &["ID", "Name", "Price", "Method", "Description"],
+        &gift_rows,
+        Some(78),
+    );
+    assert!(wrapped_table.len() > 3);
+    assert_eq!(wrapped_table[1].chars().count(), 78);
+    assert!(wrapped_table.iter().all(|line| line.chars().count() <= 78));
+    let unwrapped_table = format_table_lines(
+        &["ID", "Name", "Price", "Method", "Description"],
+        &gift_rows,
+        None,
+    );
+    assert_eq!(unwrapped_table.len(), 3);
 }

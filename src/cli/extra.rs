@@ -458,7 +458,81 @@ fn collapse_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn print_table(headers: &[&str], rows: &[Vec<String>]) {
+fn terminal_columns() -> Option<usize> {
+    (io::stdout().is_terminal() || std::env::var_os("NCELL_CAPTURED").is_some()).then(|| {
+        crossterm::terminal::size()
+            .map(|(cols, _)| usize::from(cols).saturating_sub(1).max(30))
+            .unwrap_or(79)
+    })
+}
+
+fn wrap_words(text: &str, max_width: usize) -> Vec<String> {
+    let clean = collapse_ws(text);
+    if clean.is_empty() || max_width == 0 {
+        return vec![clean];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut cur_len = 0usize;
+    for word in clean.split(' ') {
+        let wlen = word.chars().count();
+        let gap = usize::from(!current.is_empty());
+        if cur_len + gap + wlen <= max_width {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+            cur_len += gap + wlen;
+        } else {
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+                cur_len = 0;
+            }
+            if wlen <= max_width {
+                current.push_str(word);
+                cur_len = wlen;
+            } else {
+                for ch in word.chars() {
+                    if cur_len >= max_width {
+                        lines.push(std::mem::take(&mut current));
+                        cur_len = 0;
+                    }
+                    current.push(ch);
+                    cur_len += 1;
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn format_wrapped_prefixed(prefix: &str, text: &str, max_cols: Option<usize>) -> Vec<String> {
+    let clean = collapse_ws(text);
+    let prefix_len = prefix.chars().count();
+    let Some(cols) =
+        max_cols.filter(|&c| c > prefix_len + 12 && prefix_len + clean.chars().count() > c)
+    else {
+        return vec![format!("{prefix}{clean}")];
+    };
+    let indent = " ".repeat(prefix_len);
+    wrap_words(&clean, cols - prefix_len)
+        .into_iter()
+        .enumerate()
+        .map(|(i, part)| format!("{}{part}", if i == 0 { prefix } else { &indent }))
+        .collect()
+}
+
+fn format_table_lines(
+    headers: &[&str],
+    rows: &[Vec<String>],
+    max_cols: Option<usize>,
+) -> Vec<String> {
     let clean_rows: Vec<Vec<String>> = rows
         .iter()
         .map(|row| row.iter().map(|c| collapse_ws(c)).collect())
@@ -471,6 +545,27 @@ fn print_table(headers: &[&str], rows: &[Vec<String>]) {
             }
         }
     }
+    let gap = headers.len().saturating_sub(1) * 2;
+    let total_width = widths.iter().sum::<usize>() + gap;
+    let mut wrap_cols = vec![false; widths.len()];
+    if let Some(cols) = max_cols {
+        let mut excess = total_width.saturating_sub(cols);
+        while excess > 0 {
+            let Some((idx, &max_w)) = widths.iter().enumerate().max_by_key(|&(i, &w)| (w, i))
+            else {
+                break;
+            };
+            let min_w = headers[idx].chars().count().max(16);
+            if max_w <= min_w {
+                break;
+            }
+            let step = excess.min(max_w - min_w);
+            widths[idx] -= step;
+            wrap_cols[idx] = true;
+            excess -= step;
+        }
+    }
+
     let format_row = |cells: &[String]| {
         cells
             .iter()
@@ -486,11 +581,41 @@ fn print_table(headers: &[&str], rows: &[Vec<String>]) {
             .join("  ")
     };
     let header_cells: Vec<String> = headers.iter().map(|h| (*h).to_owned()).collect();
-    println!("{}", format_row(&header_cells));
-    let total_width = widths.iter().sum::<usize>() + headers.len().saturating_sub(1) * 2;
-    println!("{}", "-".repeat(total_width));
+    let mut lines = vec![format_row(&header_cells)];
+    let rendered_width = widths.iter().sum::<usize>() + gap;
+    let sep_width = max_cols.map_or(rendered_width, |cols| rendered_width.min(cols));
+    lines.push("-".repeat(sep_width));
     for row in &clean_rows {
-        println!("{}", format_row(row));
+        if wrap_cols.iter().any(|&w| w) {
+            let per_col: Vec<Vec<String>> = row
+                .iter()
+                .enumerate()
+                .map(|(i, cell)| {
+                    if *wrap_cols.get(i).unwrap_or(&false) && cell.chars().count() > widths[i] {
+                        wrap_words(cell, widths[i])
+                    } else {
+                        vec![cell.clone()]
+                    }
+                })
+                .collect();
+            let row_lines = per_col.iter().map(Vec::len).max().unwrap_or(1);
+            for line_idx in 0..row_lines {
+                let cells: Vec<String> = per_col
+                    .iter()
+                    .map(|parts| parts.get(line_idx).cloned().unwrap_or_default())
+                    .collect();
+                lines.push(format_row(&cells));
+            }
+        } else {
+            lines.push(format_row(row));
+        }
+    }
+    lines
+}
+
+fn print_table(headers: &[&str], rows: &[Vec<String>]) {
+    for line in format_table_lines(headers, rows, terminal_columns()) {
+        println!("{line}");
     }
 }
 
@@ -2703,7 +2828,9 @@ pub(super) fn handle_rewardz(
             ]);
             let tier_desc = first_non_empty(&member["currentTier"], &["tierDescription"]);
             if !tier_desc.is_empty() {
-                println!("  Info: {tier_desc}");
+                for line in format_wrapped_prefixed("  Info: ", &tier_desc, terminal_columns()) {
+                    println!("{line}");
+                }
             }
         }
         RewardzCommand::Offers {
@@ -2729,7 +2856,9 @@ pub(super) fn handle_rewardz(
                 if notice.is_empty() {
                     println!("No Rewardz offers found.");
                 } else {
-                    println!("{notice}");
+                    for line in format_wrapped_prefixed("", &notice, terminal_columns()) {
+                        println!("{line}");
+                    }
                 }
                 return Ok(());
             };
