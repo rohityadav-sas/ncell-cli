@@ -533,3 +533,42 @@ fn transcript_wraps_long_output_and_preserves_ansi_without_clipping() {
         ""
     ));
 }
+
+#[test]
+fn reserved_rows_stay_steady_while_filtering_and_release_after_reset() {
+    let completer = Completer::new();
+    let root = completer.complete("", 0, true, &[]);
+    let mut reserved = 0;
+
+    // Opening root completion expands the reserved area to hold the full popup.
+    let mut rows = dropdown(&root, 0, "", 0, 90, 40);
+    let root_height = rows.len();
+    assert!(root_height > 15);
+    apply_reserved_rows(&mut rows, &mut reserved, true, 43);
+    assert_eq!(reserved, root_height);
+    assert_eq!(rows.len(), root_height);
+
+    // Narrowing while typing "re" keeps the same reserved block so the prompt stays put.
+    let filtered = completer.complete("re", 2, false, &[]);
+    let mut rows = dropdown(&filtered, 0, "re", 0, 90, 40);
+    assert!(rows.len() < root_height);
+    apply_reserved_rows(&mut rows, &mut reserved, true, 43);
+    assert_eq!(reserved, root_height);
+    assert_eq!(rows.len(), root_height);
+
+    // Clearing/submitting/dismissing (preserve_height = false) drops trailing blank rows.
+    let mut empty_rows = Vec::new();
+    apply_reserved_rows(&mut empty_rows, &mut reserved, false, 43);
+    assert_eq!(reserved, 0);
+    assert!(empty_rows.is_empty());
+
+    // Shrinking the terminal clamps reserved height safely.
+    let mut rows = dropdown(&root, 0, "", 0, 90, 40);
+    apply_reserved_rows(&mut rows, &mut reserved, true, 12);
+    assert_eq!(reserved, 12);
+    assert_eq!(rows.len(), 12);
+
+    // Clipped non-category menus also display scroll pagination in the bottom border.
+    let clipped_root = dropdown(&root, 0, "", 0, 80, 8);
+    assert!(strip_ansi(clipped_root.last().unwrap()).contains("1–6 of"));
+}

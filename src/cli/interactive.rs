@@ -1297,7 +1297,9 @@ fn dropdown(
             paint(BORDER, "│")
         ));
     }
-    let footer = if completion.needs_categories && !completion.suggestions.is_empty() {
+    let footer = if (completion.needs_categories || shown < completion.suggestions.len())
+        && !completion.suggestions.is_empty()
+    {
         clipped(
             &format!(
                 " {}–{} of {} · ↑↓ more ",
@@ -1324,6 +1326,23 @@ fn dropdown(
     rows
 }
 
+fn apply_reserved_rows(
+    rows: &mut Vec<String>,
+    reserved: &mut usize,
+    preserve_height: bool,
+    max_rows: usize,
+) {
+    rows.truncate(max_rows);
+    if !preserve_height {
+        *reserved = 0;
+    }
+    // Keep the tallest block seen while composing one command so the prompt
+    // never slides down when the dropdown narrows, without keeping blank space
+    // after dismissing, clearing, or submitting commands.
+    *reserved = (*reserved).max(rows.len()).min(max_rows);
+    rows.resize(*reserved, String::new());
+}
+
 fn draw(
     editor: &Editor,
     completion: &Completion,
@@ -1332,7 +1351,7 @@ fn draw(
     reserved: &mut usize,
 ) -> io::Result<()> {
     let (columns, height) = terminal::size().unwrap_or((80, 24));
-    let height = usize::from(height);
+    let height = usize::from(height).max(1);
     let full_width = usize::from(columns);
     let columns = full_width.saturating_sub(1).max(1);
     let prompt = clipped(PROMPT, columns.saturating_sub(1));
@@ -1384,11 +1403,13 @@ fn draw(
         height.saturating_sub(hints.len() + 2),
     );
     rows.extend(hints);
-    rows.truncate(height.saturating_sub(1));
-    // Keep the tallest block seen since the last command so the prompt never
-    // slides back down when the dropdown shrinks.
-    *reserved = (*reserved).max(rows.len()).min(height.saturating_sub(1));
-    rows.resize(*reserved, String::new());
+    let preserve_height = !editor.input.is_empty() || editor.explicit || editor.message.is_some();
+    apply_reserved_rows(
+        &mut rows,
+        reserved,
+        preserve_height,
+        height.saturating_sub(1),
+    );
 
     let prompt_line = format!(
         "{}{}",
@@ -1604,6 +1625,12 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
             }
             Event::Key(key) => {
                 transcript.scroll = 0;
+                if key.code == KeyCode::Esc
+                    || (matches!(key.code, KeyCode::Up | KeyCode::Down)
+                        && completion.suggestions.is_empty())
+                {
+                    reserved = 0;
+                }
                 if categories.error.is_some() && suggestion_shortcut(key) {
                     categories.invalidate();
                 }
@@ -1634,6 +1661,7 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
             transcript = Transcript::default();
             transcript.push_str(&banner());
             editor.submitted();
+            reserved = 0;
             continue;
         }
         let parsed = match parse_line(&editor.input) {
@@ -1702,6 +1730,7 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
         }
         transcript.push_str("\n");
         editor.submitted();
+        reserved = 0;
         // Do not interpret the Enter/keyup left by an OTP or external editor as a new command.
         while event::poll(Duration::ZERO).map_err(fail)? {
             let _ = event::read().map_err(fail)?;
