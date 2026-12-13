@@ -573,9 +573,15 @@ fn reserved_rows_stay_steady_across_filtering_and_command_submission() {
     let clipped_root = dropdown(&root, 0, "", 0, 80, 8);
     assert!(strip_ansi(clipped_root.last().unwrap()).contains("1–6 of"));
 
-    // Running command output leaves the reserved area empty instead of pulling lines down.
-    assert_eq!(output_view_height(40, 9), 31);
-    assert_eq!(output_view_height(6, 10), 1);
+    // Before output fills the reserved area, it grows downward without pulling old lines down;
+    // once output fills or exceeds the reserved rows, the full terminal height is used.
+    assert_eq!(output_view_height(40, 9, 3), 33);
+    assert_eq!(output_view_height(40, 9, 6), 36);
+    assert_eq!(output_view_height(40, 9, 10), 40);
+    assert_eq!(output_view_height(40, 9, 25), 40);
+    assert_eq!(output_view_height(6, 10, 0), 1);
+    assert_eq!(consume_reserved(9, 6), 3);
+    assert_eq!(consume_reserved(9, 12), 0);
 }
 
 #[test]

@@ -473,13 +473,6 @@ impl Transcript {
         }
         all
     }
-    fn visible(&self, columns: usize, rows: usize, running: bool) -> Vec<(String, usize)> {
-        let all = self.wrapped_lines(columns, running);
-        let end = all
-            .len()
-            .saturating_sub(self.scroll.min(all.len().saturating_sub(rows)));
-        all[end.saturating_sub(rows)..end].to_vec()
-    }
     fn scroll_by(&mut self, delta: isize, columns: usize, height: usize) {
         let wrapped = self.wrapped_lines(columns, false).len();
         let total = wrapped + self.chrome.get();
@@ -823,15 +816,27 @@ fn pump(mut pipe: impl io::Read + Send + 'static, sender: mpsc::Sender<String>) 
     });
 }
 
-fn output_view_height(height: usize, reserved: usize) -> usize {
-    height.saturating_sub(reserved).max(1)
+fn consume_reserved(reserved: usize, added_lines: usize) -> usize {
+    reserved.saturating_sub(added_lines)
+}
+
+fn output_view_height(height: usize, reserved: usize, added_lines: usize) -> usize {
+    let remaining = consume_reserved(reserved.saturating_add(1), added_lines);
+    height.saturating_sub(remaining).max(1)
 }
 
 /// Paint only the transcript (used while a command is running).
-fn draw_output(transcript: &Transcript, reserved: usize) -> io::Result<()> {
+fn draw_output(transcript: &Transcript, reserved: usize, before_wrapped: usize) -> io::Result<()> {
     let (columns, height) = view_size();
-    let visible_height = output_view_height(height, reserved);
-    let shown = transcript.visible(columns, visible_height, true);
+    let all = transcript.wrapped_lines(columns, true);
+    let added = all.len().saturating_sub(before_wrapped);
+    let visible_height = output_view_height(height, reserved, added);
+    let end = all.len().saturating_sub(
+        transcript
+            .scroll
+            .min(all.len().saturating_sub(visible_height)),
+    );
+    let shown = &all[end.saturating_sub(visible_height)..end];
     let mut frame: Vec<u8> = Vec::with_capacity(4096);
     queue!(
         frame,
@@ -868,6 +873,7 @@ fn run_captured(
     words: &[String],
     transcript: &mut Transcript,
     reserved: usize,
+    before_wrapped: usize,
 ) -> io::Result<bool> {
     let mut command = std::process::Command::new(exe);
     command
@@ -888,12 +894,12 @@ fn run_captured(
         pump(pipe, sender.clone());
     }
     drop(sender);
-    draw_output(transcript, reserved)?;
+    draw_output(transcript, reserved, before_wrapped)?;
     loop {
         match receiver.recv_timeout(Duration::from_millis(50)) {
             Ok(chunk) => {
                 transcript.push_str(&chunk);
-                draw_output(transcript, reserved)?;
+                draw_output(transcript, reserved, before_wrapped)?;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1852,6 +1858,7 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
             }
             value => value,
         };
+        let before_wrapped = transcript.wrapped_lines(view_size().0, false).len();
         transcript.push_str(&format!(
             "{}{}\n\n",
             paint(TEAL, PROMPT),
@@ -1880,8 +1887,13 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
                 let scripted = matches!(&args.command, Some(Command::Script { .. }));
                 let is_update = args.update || matches!(&args.command, Some(Command::Update));
                 let before_lines = transcript.lines.len();
-                let succeeded = match run_captured(&current_exe, &words, &mut transcript, reserved)
-                {
+                let succeeded = match run_captured(
+                    &current_exe,
+                    &words,
+                    &mut transcript,
+                    reserved,
+                    before_wrapped,
+                ) {
                     Err(error) => {
                         transcript.push_str(&format!("Error: {error}\n"));
                         false
@@ -1911,6 +1923,8 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
             Err(ParseError::Message(message)) => editor.message = Some(message),
         }
         transcript.push_str("\n");
+        let after_wrapped = transcript.wrapped_lines(view_size().0, false).len();
+        reserved = consume_reserved(reserved, after_wrapped.saturating_sub(before_wrapped));
         editor.submitted();
         // Do not interpret the Enter/keyup left by an OTP or external editor as a new command.
         while event::poll(Duration::ZERO).map_err(fail)? {
