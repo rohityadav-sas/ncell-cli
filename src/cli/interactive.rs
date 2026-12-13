@@ -1506,19 +1506,10 @@ fn dropdown(
     rows
 }
 
-fn apply_reserved_rows(
-    rows: &mut Vec<String>,
-    reserved: &mut usize,
-    preserve_height: bool,
-    max_rows: usize,
-) {
+fn apply_reserved_rows(rows: &mut Vec<String>, reserved: &mut usize, max_rows: usize) {
     rows.truncate(max_rows);
-    if !preserve_height {
-        *reserved = 0;
-    }
-    // Keep the tallest block seen while composing one command so the prompt
-    // never slides down when the dropdown narrows, without keeping blank space
-    // after dismissing, clearing, or submitting commands.
+    // Keep the tallest popup block seen in this session so neither filtering
+    // nor running a command collapses the space below the prompt and shifts the screen.
     *reserved = (*reserved).max(rows.len()).min(max_rows);
     rows.resize(*reserved, String::new());
 }
@@ -1583,13 +1574,7 @@ fn draw(
         height.saturating_sub(hints.len() + 2),
     );
     rows.extend(hints);
-    let preserve_height = !editor.input.is_empty() || editor.explicit || editor.message.is_some();
-    apply_reserved_rows(
-        &mut rows,
-        reserved,
-        preserve_height,
-        height.saturating_sub(1),
-    );
+    apply_reserved_rows(&mut rows, reserved, height.saturating_sub(1));
 
     let prompt_line = format!(
         "{}{}",
@@ -1926,7 +1911,6 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
         }
         transcript.push_str("\n");
         editor.submitted();
-        reserved = 0;
         // Do not interpret the Enter/keyup left by an OTP or external editor as a new command.
         while event::poll(Duration::ZERO).map_err(fail)? {
             let _ = event::read().map_err(fail)?;

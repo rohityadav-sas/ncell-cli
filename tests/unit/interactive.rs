@@ -535,7 +535,7 @@ fn transcript_wraps_long_output_and_preserves_ansi_without_clipping() {
 }
 
 #[test]
-fn reserved_rows_stay_steady_while_filtering_and_release_after_reset() {
+fn reserved_rows_stay_steady_across_filtering_and_command_submission() {
     let completer = Completer::new();
     let root = completer.complete("", 0, true, &[]);
     let mut reserved = 0;
@@ -544,7 +544,7 @@ fn reserved_rows_stay_steady_while_filtering_and_release_after_reset() {
     let mut rows = dropdown(&root, 0, "", 0, 90, 40);
     let root_height = rows.len();
     assert!(root_height > 15);
-    apply_reserved_rows(&mut rows, &mut reserved, true, 43);
+    apply_reserved_rows(&mut rows, &mut reserved, 43);
     assert_eq!(reserved, root_height);
     assert_eq!(rows.len(), root_height);
 
@@ -552,19 +552,20 @@ fn reserved_rows_stay_steady_while_filtering_and_release_after_reset() {
     let filtered = completer.complete("re", 2, false, &[]);
     let mut rows = dropdown(&filtered, 0, "re", 0, 90, 40);
     assert!(rows.len() < root_height);
-    apply_reserved_rows(&mut rows, &mut reserved, true, 43);
+    apply_reserved_rows(&mut rows, &mut reserved, 43);
     assert_eq!(reserved, root_height);
     assert_eq!(rows.len(), root_height);
 
-    // Clearing/submitting/dismissing (preserve_height = false) drops trailing blank rows.
+    // Selecting a complete command or returning to an empty prompt after running it keeps
+    // the already-taken space below the prompt so the screen never snaps down.
     let mut empty_rows = Vec::new();
-    apply_reserved_rows(&mut empty_rows, &mut reserved, false, 43);
-    assert_eq!(reserved, 0);
-    assert!(empty_rows.is_empty());
+    apply_reserved_rows(&mut empty_rows, &mut reserved, 43);
+    assert_eq!(reserved, root_height);
+    assert_eq!(empty_rows.len(), root_height);
 
     // Shrinking the terminal clamps reserved height safely.
     let mut rows = dropdown(&root, 0, "", 0, 90, 40);
-    apply_reserved_rows(&mut rows, &mut reserved, true, 12);
+    apply_reserved_rows(&mut rows, &mut reserved, 12);
     assert_eq!(reserved, 12);
     assert_eq!(rows.len(), 12);
 
