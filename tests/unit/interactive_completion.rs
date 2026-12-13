@@ -340,4 +340,18 @@ fn new_commands_and_enum_options_complete_without_plan_pack_crosstalk() {
     assert_eq!(values(&saapati_cat), ["balance", "data", "voice", "sms"]);
     assert!(!options("gift send 9812345678 ", true).needs_packs);
     assert!(options("gift send 9812345678 ", false).hint.is_some());
+
+    let online_hint = options("recharge online 5 ", false).hint.unwrap();
+    assert!(online_hint.contains("--gateway <GATEWAY>"));
+    assert!(online_hint.contains("Required"));
+    assert_eq!(
+        values(&options("recharge online 5 ", true))
+            .first()
+            .copied(),
+        Some("--gateway")
+    );
+    let block_hint = options("sim block ", false).hint.unwrap();
+    assert!(block_hint.contains("--reason <REASON>"));
+    assert!(block_hint.contains("--address <ADDRESS>"));
+    assert!(block_hint.contains("Required"));
 }

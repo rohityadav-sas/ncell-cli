@@ -572,3 +572,56 @@ fn reserved_rows_stay_steady_while_filtering_and_release_after_reset() {
     let clipped_root = dropdown(&root, 0, "", 0, 80, 8);
     assert!(strip_ansi(clipped_root.last().unwrap()).contains("1–6 of"));
 }
+
+#[test]
+fn missing_or_invalid_arguments_block_enter_and_list_required_arguments() {
+    for (input, expected_parts) in [
+        ("recharge online 5", &["--gateway <GATEWAY>"][..]),
+        ("sms send-free", &["<NUMBER>", "<TEXT>"]),
+        ("sms send-free 9800000001", &["<TEXT>"]),
+        (
+            "sim block",
+            &[
+                "--reason <REASON>",
+                "--alt-number <ALT_NUMBER>",
+                "--doc-type <DOC_TYPE>",
+                "--doc-id <DOC_ID>",
+                "--address <ADDRESS>",
+            ],
+        ),
+        ("transfer send 9800000001", &["<AMOUNT>"]),
+        ("gift send 9800000001", &["<ID>"]),
+        ("recharge card", &["<PIN>"]),
+        ("login", &["<NUMBER>"]),
+        ("plans subscribe", &["<ID>"]),
+        ("sim", &["services", "block"]),
+    ] {
+        match parse_line(input) {
+            Err(ParseError::Message(msg)) => {
+                for part in expected_parts {
+                    assert!(
+                        msg.contains(part),
+                        "`{input}` error `{msg}` missing `{part}`"
+                    );
+                }
+            }
+            Ok(_) => panic!("`{input}` unexpectedly succeeded parse_line"),
+            Err(ParseError::Display(_)) => panic!("`{input}` unexpectedly returned help"),
+        }
+    }
+
+    for invalid_input in [
+        "login 123",
+        "sms send-free 9800000001 \"   \"",
+        "recharge card 123",
+        "recharge online 0 --gateway esewa",
+        "transfer send 9800000001 -5",
+        "gift activate \"   \"",
+        "plans search \"  \"",
+    ] {
+        assert!(
+            matches!(parse_line(invalid_input), Err(ParseError::Message(_))),
+            "expected upfront validation failure for `{invalid_input}`"
+        );
+    }
+}

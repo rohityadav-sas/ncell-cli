@@ -284,19 +284,50 @@ fn parse_task_id(value: &str) -> std::result::Result<TaskId, String> {
             .ok_or_else(|| "Task ID must be a positive integer or all".into())
     }
 }
+fn non_empty_arg(raw: &str, message: &'static str) -> std::result::Result<(), String> {
+    if raw.trim().is_empty() {
+        Err(message.into())
+    } else {
+        Ok(())
+    }
+}
+
 fn validate_args(args: &Args) -> std::result::Result<(), String> {
-    if let Some(Command::Game {
-        action: GameCommand::ClaimTask { ids },
-    }) = &args.command
-        && ids.contains(&TaskId::All)
-        && ids.len() != 1
-    {
-        return Err("Use all alone, without task IDs".into());
+    let Some(command) = &args.command else {
+        return Ok(());
+    };
+    match command {
+        Command::Login { number, .. }
+        | Command::Account {
+            action:
+                AccountCommand::Add { number, .. }
+                | AccountCommand::Remove { number }
+                | AccountCommand::Switch { number },
+        } => {
+            normalize_number(number).map_err(|e| e.to_string())?;
+        }
+        Command::Sms {
+            action: SmsCommand::SendFree { number, text },
+        } => {
+            normalize_number(number).map_err(|e| e.to_string())?;
+            non_empty_arg(text, "SMS message cannot be empty")?;
+        }
+        Command::Plans {
+            action: Some(PlanCommand::Search { keyword, .. }),
+            ..
+        } => non_empty_arg(keyword, "Search text cannot be empty")?,
+        Command::Plans {
+            action: Some(PlanCommand::Subscribe { id, .. }),
+            ..
+        } => non_empty_arg(id, "Plan ID cannot be empty")?,
+        Command::Game {
+            action: GameCommand::ClaimTask { ids },
+        } if ids.contains(&TaskId::All) && ids.len() != 1 => {
+            return Err("Use all alone, without task IDs".into());
+        }
+        _ => {}
     }
-    if let Some(command) = &args.command {
-        extra::validate_command(command)?;
-    }
-    Ok(())
+    extra::validate_command(command)
 }
 fn insufficient_tokens(error: &Error) -> bool {
     matches!(error, Error::CheckIn { status: 200, message, .. } if {

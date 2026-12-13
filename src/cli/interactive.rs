@@ -1463,6 +1463,30 @@ fn draw(
     output.flush()
 }
 
+fn format_clap_error(error: &clap::Error) -> String {
+    let rendered = error.render().to_string();
+    let lines: Vec<&str> = rendered
+        .lines()
+        .take_while(|line| !line.trim().is_empty())
+        .collect();
+    let Some(first) = lines.first() else {
+        return "Invalid command".into();
+    };
+    let head = first.trim().trim_start_matches("error: ");
+    let details: Vec<&str> = lines[1..]
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .collect();
+    if details.is_empty() {
+        head.to_owned()
+    } else if head.ends_with(':') {
+        format!("{head} {}", details.join(", "))
+    } else {
+        format!("{head} ({})", details.join("; "))
+    }
+}
+
 /// Tokenize once and share the words: parsing validates them, dispatch
 /// reuses the same vector instead of tokenizing the line a second time.
 fn parse_line(input: &str) -> std::result::Result<(Args, Vec<String>), ParseError> {
@@ -1485,15 +1509,7 @@ fn parse_line(input: &str) -> std::result::Result<(Args, Vec<String>), ParseErro
             ) {
                 ParseError::Display(error.to_string())
             } else {
-                ParseError::Message(
-                    error
-                        .to_string()
-                        .lines()
-                        .next()
-                        .unwrap_or("Invalid command")
-                        .trim_start_matches("error: ")
-                        .to_owned(),
-                )
+                ParseError::Message(format_clap_error(&error))
             }
         })?;
     super::validate_args(&args).map_err(ParseError::Message)?;

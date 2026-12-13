@@ -266,11 +266,13 @@ impl Completer {
                 let hint_arg = positional_args
                     .get(positional + usize::from(complete_value))
                     .unwrap_or(&arg);
-                result.hint = Some(format!(
-                    "{}  ·  {}",
-                    remaining.join(" "),
-                    argument_description(hint_arg)
-                ));
+                let desc = argument_description(hint_arg);
+                let label = if hint_arg.is_required_set() && !desc.contains("Required") {
+                    format!("{desc} · Required")
+                } else {
+                    desc
+                };
+                result.hint = Some(format!("{}  ·  {label}", remaining.join(" ")));
             }
             if visible && !prefix.starts_with('-') && !complete_value {
                 result
@@ -282,6 +284,40 @@ impl Completer {
             }
         } else if command.is_subcommand_required_set() && !path.is_empty() && prefix.is_empty() {
             result.hint = Some("Choose a subcommand".into());
+        } else if !command.is_subcommand_required_set() {
+            let missing_flags: Vec<_> = command
+                .get_arguments()
+                .filter(|arg| {
+                    !arg.is_hide_set()
+                        && arg.is_required_set()
+                        && !arg.is_positional()
+                        && arg.get_long().is_some()
+                        && !used.contains(arg.get_id().as_str())
+                })
+                .collect();
+            if !missing_flags.is_empty() {
+                let names = missing_flags
+                    .iter()
+                    .map(|arg| {
+                        format!(
+                            "--{} <{}>",
+                            arg.get_long().unwrap(),
+                            arg.get_id().as_str().to_uppercase()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                result.hint = Some(if missing_flags.len() == 1 {
+                    let desc = argument_description(missing_flags[0]);
+                    if desc.contains("Required") {
+                        format!("{names}  ·  {desc}")
+                    } else {
+                        format!("{names}  ·  {desc} · Required")
+                    }
+                } else {
+                    format!("{names}  ·  Required")
+                });
+            }
         }
         let inspecting_plan_id =
             path == ["plans"] && !prefix.is_empty() && prefix.chars().all(|ch| ch.is_ascii_digit());
@@ -323,8 +359,8 @@ impl Completer {
                                 '›',
                             );
                             item.open_subcommands = child.is_subcommand_required_set();
-                            item.continue_input = child.is_subcommand_required_set()
-                                || positionals(child).iter().any(|arg| arg.is_required_set());
+                            item.continue_input =
+                                child.is_subcommand_required_set() || has_required_args(child);
                             item
                         }),
                 );
@@ -353,9 +389,10 @@ impl Completer {
                     .filter(|arg| format!("--{}", arg.get_long().unwrap()).starts_with(prefix))
                     .collect::<Vec<_>>();
                 flags.sort_by_key(|arg| match arg.get_id().as_str() {
-                    "json" => 1,
-                    "help" | "version" => 2,
-                    _ => 0,
+                    _ if arg.is_required_set() => 0,
+                    "json" => 2,
+                    "help" | "version" => 3,
+                    _ => 1,
                 });
                 result.suggestions.extend(flags.into_iter().map(|arg| {
                     let mut item = Suggestion::new(
@@ -372,6 +409,11 @@ impl Completer {
     }
 }
 
+fn has_required_args(command: &Command) -> bool {
+    command
+        .get_arguments()
+        .any(|arg| !arg.is_hide_set() && arg.is_required_set())
+}
 fn positionals(command: &Command) -> Vec<&Arg> {
     let mut args = command.get_positionals().collect::<Vec<_>>();
     args.sort_by_key(|arg| arg.get_index());
@@ -450,7 +492,14 @@ fn value_hint(arg: &Arg) -> String {
         "count" => "<count> Positive number, or all".into(),
         "delay" => "<delay> Duration such as 1.5s, 2m, 1h".into(),
         "days" => "<days> Number of days (e.g. 7)".into(),
-        _ => format!("<{}>  ·  {}", arg.get_id(), argument_description(arg)),
+        _ => {
+            let desc = argument_description(arg);
+            if arg.is_required_set() && !desc.contains("Required") {
+                format!("<{}>  ·  {desc} · Required", arg.get_id())
+            } else {
+                format!("<{}>  ·  {desc}", arg.get_id())
+            }
+        }
     }
 }
 fn value_suggestions(

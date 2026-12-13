@@ -336,7 +336,7 @@ pub(super) enum RechargeCommand {
         amount: String,
         /// Payment gateway name or ID
         #[arg(long)]
-        gateway: Option<String>,
+        gateway: String,
         /// Target Ncell number
         #[arg(long)]
         number: Option<String>,
@@ -830,53 +830,156 @@ fn validate_range(value: u64, min: u64, max: u64, label: &'static str) -> Result
     }
 }
 
-pub(super) fn validate_command(command: &Command) -> std::result::Result<(), String> {
-    match command {
-        Command::Usage { days, action: None } if !(1..=30).contains(days) => {
-            Err("Days must be between 1 and 30".into())
-        }
-        Command::Usage {
-            action:
-                Some(UsageCommand::Details {
-                    days, page, limit, ..
-                }),
-            ..
-        } => {
-            if !(1..=30).contains(days) {
-                return Err("Days must be between 1 and 30".into());
-            }
-            if *page == 0 {
-                return Err("Page must be at least 1".into());
-            }
-            if !(1..=200).contains(limit) {
-                return Err("Limit must be between 1 and 200".into());
-            }
-            Ok(())
-        }
-        Command::History {
-            action: HistoryCommand::Packs { days, page, limit },
-        } => {
-            if !(1..=90).contains(days) {
-                return Err("Days must be between 1 and 90".into());
-            }
-            if *page == 0 {
-                return Err("Page must be at least 1".into());
-            }
-            if !(1..=200).contains(limit) {
-                return Err("Limit must be between 1 and 200".into());
-            }
-            Ok(())
-        }
-        Command::Rewardz {
-            action:
-                Some(
-                    RewardzCommand::Offers { limit, .. }
-                    | RewardzCommand::History { limit, .. }
-                    | RewardzCommand::Expiring { limit, .. },
-                ),
-        } if !(1..=100).contains(limit) => Err("Limit must be between 1 and 100".into()),
-        _ => Ok(()),
+fn validate_card_pin(pin: &str) -> Result<&str> {
+    let clean = pin.trim();
+    if clean.len() < 6 || !clean.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::InvalidInput("Card PIN must be at least 6 digits"));
     }
+    Ok(clean)
+}
+
+fn require_non_empty<'a>(raw: &'a str, label: &'static str) -> Result<&'a str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Err(Error::InvalidInput(label))
+    } else {
+        Ok(trimmed)
+    }
+}
+
+pub(super) fn validate_command(command: &Command) -> std::result::Result<(), String> {
+    let result: Result<()> = (|| {
+        match command {
+            Command::Sim { action } => match action {
+                SimCommand::Services | SimCommand::Payg { .. } => {}
+                SimCommand::Unsubscribe { service, .. } => {
+                    require_non_empty(service, "Service code or name cannot be empty")?;
+                }
+                SimCommand::Block {
+                    reason,
+                    alt_number,
+                    doc_type,
+                    doc_id,
+                    address,
+                    ..
+                } => {
+                    normalize_number(alt_number)?;
+                    require_non_empty(reason, "Reason cannot be empty")?;
+                    require_non_empty(doc_type, "Document type cannot be empty")?;
+                    require_non_empty(doc_id, "Document ID cannot be empty")?;
+                    require_non_empty(address, "Address cannot be empty")?;
+                }
+            },
+            Command::Usage { days, action: None } => {
+                validate_range(*days, 1, 30, "Days must be between 1 and 30")?;
+            }
+            Command::Usage {
+                action:
+                    Some(UsageCommand::Details {
+                        days,
+                        page,
+                        limit,
+                        otp,
+                        ..
+                    }),
+                ..
+            } => {
+                validate_range(*days, 1, 30, "Days must be between 1 and 30")?;
+                if *page == 0 {
+                    return Err(Error::InvalidInput("Page must be at least 1"));
+                }
+                validate_range(*limit, 1, 200, "Limit must be between 1 and 200")?;
+                if let Some(code) = otp {
+                    require_non_empty(code, "OTP cannot be empty")?;
+                }
+            }
+            Command::History {
+                action: HistoryCommand::Packs { days, page, limit },
+            } => {
+                validate_range(*days, 1, 90, "Days must be between 1 and 90")?;
+                if *page == 0 {
+                    return Err(Error::InvalidInput("Page must be at least 1"));
+                }
+                validate_range(*limit, 1, 200, "Limit must be between 1 and 200")?;
+            }
+            Command::Saapati {
+                action: Some(SaapatiCommand::Apply { target, .. }),
+            } => {
+                require_non_empty(target, "Specify a loan amount or option ID")?;
+            }
+            Command::Transfer { action } => match action {
+                TransferCommand::Send {
+                    number,
+                    amount,
+                    otp,
+                    ..
+                } => {
+                    normalize_number(number)?;
+                    parse_positive_amount(amount)?;
+                    if let Some(code) = otp {
+                        require_non_empty(code, "OTP cannot be empty")?;
+                    }
+                }
+                TransferCommand::Request { number, amount, .. } => {
+                    normalize_number(number)?;
+                    parse_positive_amount(amount)?;
+                }
+                TransferCommand::Requests => {}
+                TransferCommand::Respond { id, .. } => {
+                    require_non_empty(id, "Request ID cannot be empty")?;
+                }
+            },
+            Command::Gift { action } => match action {
+                GiftCommand::Send {
+                    number, id, online, ..
+                } => {
+                    normalize_number(number)?;
+                    require_non_empty(id, "Gift product ID cannot be empty")?;
+                    if let Some(gw) = online {
+                        require_non_empty(gw, "Payment gateway cannot be empty")?;
+                    }
+                }
+                GiftCommand::Activate { code, .. } => {
+                    require_non_empty(code, "Voucher code cannot be empty")?;
+                }
+                GiftCommand::List { .. } | GiftCommand::Vouchers | GiftCommand::History { .. } => {}
+            },
+            Command::Recharge { action } => match action {
+                RechargeCommand::Info => {}
+                RechargeCommand::Card { pin, number, .. } => {
+                    validate_card_pin(pin)?;
+                    if let Some(target) = number {
+                        normalize_number(target)?;
+                    }
+                }
+                RechargeCommand::Online {
+                    amount,
+                    gateway,
+                    number,
+                    ..
+                } => {
+                    parse_positive_amount(amount)?;
+                    require_non_empty(gateway, "Payment gateway cannot be empty")?;
+                    if let Some(target) = number {
+                        normalize_number(target)?;
+                    }
+                }
+            },
+            Command::Rewardz {
+                action:
+                    Some(
+                        RewardzCommand::Offers { limit, .. }
+                        | RewardzCommand::History { limit, .. }
+                        | RewardzCommand::Expiring { limit, .. },
+                    ),
+            } => {
+                validate_range(*limit, 1, 100, "Limit must be between 1 and 100")?;
+            }
+            _ => {}
+        }
+        Ok(())
+    })();
+    result.map_err(|e| e.to_string())
 }
 
 fn mask_pin(pin: &str) -> String {
@@ -2724,10 +2827,7 @@ pub(super) fn handle_recharge(
             yes,
             dry_run,
         } => {
-            let clean_pin = pin.trim();
-            if clean_pin.len() < 6 || !clean_pin.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(Error::InvalidInput("Card PIN must be at least 6 digits"));
-            }
+            let clean_pin = validate_card_pin(&pin)?;
             let explicit_target = number.as_deref().map(normalize_number).transpose()?;
             if dry_run {
                 let target_label = explicit_target
@@ -2780,7 +2880,7 @@ pub(super) fn handle_recharge(
             let client = runtime.client()?;
             let (gw_id, active_msisdn) = authenticated(client.clone(), |client, account, _| {
                 let gateways = client.payment_gateways(&account.msisdn, &account.access_token)?;
-                let gw_id = resolve_gateway_id(&gateways, gateway.as_deref())?;
+                let gw_id = resolve_gateway_id(&gateways, Some(&gateway))?;
                 Ok((gw_id, account.msisdn.clone()))
             })?;
             let target = explicit_target.unwrap_or(active_msisdn);

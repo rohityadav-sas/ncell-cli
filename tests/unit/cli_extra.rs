@@ -155,6 +155,11 @@ fn parses_and_validates_all_new_commands_and_flags() {
         &["ncell", "history", "packs", "--days", "91"],
         &["ncell", "history", "packs", "--limit", "0"],
         &["ncell", "rewardz", "offers", "--limit", "101"],
+        &["ncell", "recharge", "card", "123"],
+        &["ncell", "recharge", "online", "0", "--gateway", "esewa"],
+        &["ncell", "transfer", "send", "123", "50"],
+        &["ncell", "sim", "unsubscribe", "   "],
+        &["ncell", "gift", "activate", "   "],
     ];
     for argv in invalid_ranges {
         let parsed = Args::try_parse_from(*argv).unwrap();
@@ -164,6 +169,7 @@ fn parses_and_validates_all_new_commands_and_flags() {
             argv
         );
     }
+    assert!(Args::try_parse_from(["ncell", "recharge", "online", "5"]).is_err());
 }
 
 #[test]
