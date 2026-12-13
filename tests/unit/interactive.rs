@@ -378,7 +378,10 @@ fn pack_cache_expires_after_five_minutes_and_acceptance_routes_sms_catalog() {
     assert!(matches!(
         parsed.0.command,
         Some(Command::Plans {
-            action: Some(super::super::PlanCommand::Subscribe { category: 50, .. }),
+            action: Some(super::super::PlanCommand::Subscribe {
+                category: Some(50),
+                ..
+            }),
             ..
         })
     ));

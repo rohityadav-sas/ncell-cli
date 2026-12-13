@@ -69,7 +69,7 @@ fn flags_prioritize_action_options_and_hide_flags_already_used() {
     let result = options("plans --", false);
     assert_eq!(
         values(&result),
-        ["--category", "--sort", "--json", "--help"]
+        ["--category", "--sort", "--refresh", "--json", "--help"]
     );
     assert_eq!(result.suggestions[0].description, "Plan category ID");
     let result = options("login 9812345678 --verify --", false);
@@ -305,4 +305,28 @@ fn subscribe_catalog_merges_pack_ids_and_preserves_category_membership() {
     let request = options("plans subscribe ", true);
     assert!(request.needs_packs);
     assert!(!options("plans subscribe ", false).needs_packs);
+}
+
+#[test]
+fn new_commands_and_enum_options_complete_without_plan_pack_crosstalk() {
+    let opts = options("", true);
+    let root = values(&opts);
+    for expected in [
+        "sim", "usage", "history", "saapati", "transfer", "gift", "recharge", "rewardz", "centers",
+    ] {
+        assert!(root.contains(&expected), "missing root command {expected}");
+    }
+    assert_eq!(
+        values(&options("sim payg ", true)),
+        ["enable", "disable", "--help"]
+    );
+    assert_eq!(
+        values(&options("gift list --sort ", true)),
+        ["price", "validity", "name"]
+    );
+    let saapati_cat = options("saapati apply 40 --category ", true);
+    assert!(!saapati_cat.needs_categories);
+    assert_eq!(values(&saapati_cat), ["balance", "data", "voice", "sms"]);
+    assert!(!options("gift send 9812345678 ", true).needs_packs);
+    assert!(options("gift send 9812345678 ", false).hint.is_some());
 }

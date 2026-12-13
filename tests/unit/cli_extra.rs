@@ -1,0 +1,317 @@
+use super::*;
+use crate::cli::{Args, Command, run_with, validate_args};
+use clap::Parser;
+use ncell_cli::api::Client;
+use serde_json::json;
+use std::path::Path;
+
+#[test]
+fn parses_and_validates_all_new_commands_and_flags() {
+    let valid_invocations: &[&[&str]] = &[
+        &["ncell", "sim", "services"],
+        &["ncell", "sim", "unsubscribe", "101", "--dry-run"],
+        &["ncell", "sim", "payg", "disable", "--yes"],
+        &[
+            "ncell",
+            "sim",
+            "block",
+            "--reason",
+            "Lost",
+            "--alt-number",
+            "9800000001",
+            "--doc-type",
+            "Citizenship",
+            "--doc-id",
+            "123",
+            "--address",
+            "Kathmandu",
+            "--dry-run",
+        ],
+        &["ncell", "usage"],
+        &["ncell", "usage", "--days", "30"],
+        &[
+            "ncell",
+            "usage",
+            "details",
+            "--days",
+            "7",
+            "--category",
+            "data",
+            "--otp",
+            "123456",
+        ],
+        &[
+            "ncell", "history", "packs", "--days", "30", "--page", "1", "--limit", "20",
+        ],
+        &["ncell", "history", "recharge"],
+        &["ncell", "history", "transfer"],
+        &["ncell", "history", "missed-calls"],
+        &["ncell", "saapati"],
+        &["ncell", "saapati", "list", "--type", "data"],
+        &[
+            "ncell",
+            "saapati",
+            "apply",
+            "40",
+            "--category",
+            "balance",
+            "--dry-run",
+        ],
+        &[
+            "ncell",
+            "transfer",
+            "send",
+            "9800000001",
+            "50",
+            "--otp",
+            "111222",
+            "--yes",
+        ],
+        &[
+            "ncell",
+            "transfer",
+            "request",
+            "9800000001",
+            "50",
+            "--dry-run",
+        ],
+        &["ncell", "transfer", "requests"],
+        &["ncell", "transfer", "respond", "REQ1", "accept", "--yes"],
+        &[
+            "ncell", "gift", "list", "--type", "data", "--sort", "validity", "--desc",
+        ],
+        &[
+            "ncell",
+            "gift",
+            "send",
+            "9800000001",
+            "10",
+            "--from",
+            "A",
+            "--message",
+            "Hi",
+            "--online",
+            "esewa",
+            "--dry-run",
+        ],
+        &["ncell", "gift", "vouchers"],
+        &["ncell", "gift", "activate", "CODE1", "--yes"],
+        &["ncell", "gift", "history", "--kind", "received", "--desc"],
+        &["ncell", "recharge", "info"],
+        &[
+            "ncell",
+            "recharge",
+            "card",
+            "1234567890123456",
+            "--number",
+            "9800000001",
+            "--dry-run",
+        ],
+        &[
+            "ncell",
+            "recharge",
+            "online",
+            "100",
+            "--gateway",
+            "khalti",
+            "--yes",
+        ],
+        &["ncell", "rewardz"],
+        &["ncell", "rewardz", "status"],
+        &[
+            "ncell", "rewardz", "offers", "--type", "1", "--start", "0", "--limit", "50",
+        ],
+        &["ncell", "rewardz", "redeem", "77", "--dry-run"],
+        &[
+            "ncell", "rewardz", "history", "--type", "burn", "--limit", "10",
+        ],
+        &["ncell", "rewardz", "expiring", "--months", "3"],
+        &["ncell", "centers"],
+        &["ncell", "centers", "Kathmandu"],
+    ];
+
+    for argv in valid_invocations {
+        let parsed = Args::try_parse_from(*argv)
+            .unwrap_or_else(|e| panic!("failed to parse {:?}: {e}", argv));
+        validate_args(&parsed).unwrap_or_else(|e| panic!("failed to validate {:?}: {e}", argv));
+    }
+
+    assert!(matches!(
+        Args::try_parse_from(["ncell", "saapati"]).unwrap().command,
+        Some(Command::Saapati { action: None })
+    ));
+    assert!(matches!(
+        Args::try_parse_from(["ncell", "rewardz"]).unwrap().command,
+        Some(Command::Rewardz { action: None })
+    ));
+
+    let invalid_ranges: &[&[&str]] = &[
+        &["ncell", "usage", "--days", "0"],
+        &["ncell", "usage", "--days", "31"],
+        &["ncell", "usage", "details", "--page", "0"],
+        &["ncell", "usage", "details", "--limit", "201"],
+        &["ncell", "history", "packs", "--days", "91"],
+        &["ncell", "history", "packs", "--limit", "0"],
+        &["ncell", "rewardz", "offers", "--limit", "101"],
+    ];
+    for argv in invalid_ranges {
+        let parsed = Args::try_parse_from(*argv).unwrap();
+        assert!(
+            validate_args(&parsed).is_err(),
+            "expected validation failure for {:?}",
+            argv
+        );
+    }
+}
+
+#[test]
+fn validation_and_formatting_helpers_cover_edge_cases() {
+    assert_eq!(parse_positive_amount(" 50.5 ").unwrap(), "50.5");
+    for bad in ["0", "-5", "abc", "1e5", "+10", "NaN"] {
+        assert!(parse_positive_amount(bad).is_err(), "{bad}");
+    }
+    assert_eq!(mask_pin("123456789012"), "********9012");
+    assert_eq!(mask_pin("123"), "***");
+
+    assert_eq!(
+        loyalty_cache_path(Path::new("/tmp/cache"), "+977-9800000000").unwrap(),
+        Path::new("/tmp/cache/loyalty-9779800000000.json")
+    );
+    assert!(loyalty_cache_path(Path::new("/tmp/cache"), "no-digits").is_none());
+
+    let profile = json!({
+        "status": "B01",
+        "simType": "USIM",
+        "subscriberDetail": {
+            "firstName": "Ram",
+            "middleName": "B",
+            "lastName": "Thapa",
+            "ratePlanDisplayName": null,
+            "ratePlanName": "Education  Plan",
+            "email": "ram@example.com",
+            "dateOfBirth": "2000-01-01",
+            "registerDate": "2020-01-01"
+        },
+        "paymentDetail": {"paidMode": "PREPAID", "loanAmount": "40"},
+        "pinPukDetails": {"pin1": "1234", "puk1": "99998888"},
+        "supplementaryNumberList": [{"msisdn": "9800000002", "status": "Active"}],
+        "linkedAccountList": [{"msisdn": "9800000003", "gatewayName": "eSewa"}]
+    });
+    assert_eq!(profile_full_name(&profile), "Ram B Thapa");
+    print_profile("9800000000", &profile);
+}
+
+#[test]
+fn service_sr_and_gateway_matchers_work_safely() {
+    let services = json!({
+        "productList": [
+            {"subscriptionCode": "101", "productName": "Ringtone Pack", "isDeactivationAllowed": true},
+            {"subscriptionCode": "102", "productName": "Core Plan", "isDeactivationAllowed": false}
+        ],
+        "digitalVASList": [
+            {"subscriptionCode": "202", "productName": "Cloud Drive", "vendorId": "V", "serviceId": "S"}
+        ]
+    });
+    let (item, is_dig) = find_subscribed_service(&services, "101").unwrap();
+    assert_eq!(item["productName"], "Ringtone Pack");
+    assert!(!is_dig);
+    let (item, is_dig) = find_subscribed_service(&services, "cloud").unwrap();
+    assert_eq!(item["subscriptionCode"], "202");
+    assert!(is_dig);
+    assert!(find_subscribed_service(&services, "missing").is_err());
+
+    let sr = json!({"srTypeList": [{"srId": "99", "srTypeName": "SIM Block/UnBlock"}]});
+    assert_eq!(find_sim_block_sr_id(&sr).unwrap(), "99");
+    assert!(find_sim_block_sr_id(&json!({"srTypeList": []})).is_err());
+
+    let gateways = json!({
+        "responseData": [{
+            "paymentGateways": [
+                {"paymentGatewayIdentifier": "81", "displayName": "eSewa", "name": "eSewa"},
+                {"paymentGatewayIdentifier": "44", "displayName": "Khalti", "name": "Khalti"}
+            ]
+        }]
+    });
+    assert_eq!(resolve_gateway_id(&gateways, Some("esewa")).unwrap(), "81");
+    assert_eq!(resolve_gateway_id(&gateways, Some("44")).unwrap(), "44");
+    assert!(resolve_gateway_id(&gateways, None).is_err());
+    assert!(resolve_gateway_id(&gateways, Some("unknown")).is_err());
+}
+
+#[test]
+fn dry_run_and_script_compatibility_never_trigger_network_or_fail_validation() {
+    let mut mock = mockito::Server::new();
+    let _no_calls = mock.mock("POST", mockito::Matcher::Any).expect(0).create();
+    let mut rt = Runtime {
+        client: Some(Client::with_base_url(&mock.url()).unwrap()),
+        game: None,
+    };
+
+    for argv in [
+        vec!["ncell", "sim", "payg", "disable", "--dry-run", "--json"],
+        vec![
+            "ncell",
+            "sim",
+            "block",
+            "--reason",
+            "Lost",
+            "--alt-number",
+            "9800000001",
+            "--doc-type",
+            "Citizenship",
+            "--doc-id",
+            "123",
+            "--address",
+            "KTM",
+            "--dry-run",
+            "--json",
+        ],
+        vec!["ncell", "saapati", "apply", "40", "--dry-run", "--json"],
+        vec![
+            "ncell",
+            "transfer",
+            "send",
+            "9800000001",
+            "50",
+            "--dry-run",
+            "--json",
+        ],
+        vec![
+            "ncell",
+            "transfer",
+            "request",
+            "9800000001",
+            "50",
+            "--dry-run",
+            "--json",
+        ],
+        vec![
+            "ncell",
+            "transfer",
+            "respond",
+            "REQ1",
+            "accept",
+            "--dry-run",
+            "--json",
+        ],
+        vec!["ncell", "gift", "activate", "V1", "--dry-run", "--json"],
+        vec![
+            "ncell",
+            "recharge",
+            "card",
+            "1234567890123456",
+            "--dry-run",
+            "--json",
+        ],
+    ] {
+        let args = Args::try_parse_from(argv).unwrap();
+        run_with(args, &mut rt).unwrap();
+    }
+
+    // Deterministic confirmation tests independent of test-runner TTY state
+    use crate::cli::confirm_action_with;
+    assert!(confirm_action_with(true, false, || unreachable!(), "no tty", "cancelled").is_ok());
+    assert!(confirm_action_with(false, false, || unreachable!(), "no tty", "cancelled").is_err());
+    assert!(confirm_action_with(false, true, || Ok("yes\n".into()), "no tty", "cancelled").is_ok());
+    assert!(confirm_action_with(false, true, || Ok("no\n".into()), "no tty", "cancelled").is_err());
+}

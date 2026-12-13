@@ -151,7 +151,7 @@ fn resource_actions_are_scoped_and_options_stay_with_their_action() {
     for command in [
         vec!["plans"],
         vec!["plans", "--category", "50"],
-        vec!["plans", "categories"],
+        vec!["plans", "1256"],
         vec!["docs"],
         vec![
             "plans",
@@ -228,7 +228,7 @@ fn spin_count_and_delay_accept_units_and_reject_invalid_values() {
             parse_delay(input).unwrap(),
             Duration::from_secs_f64(seconds)
         );
-        for game in ["spin", "scratch", "math"] {
+        for game in ["spin", "scratch", "math", "runner"] {
             assert!(
                 Args::try_parse_from(["ncell", "game", game, "--count", "3", "--delay", input])
                     .is_ok()
@@ -245,7 +245,7 @@ fn spin_count_and_delay_accept_units_and_reject_invalid_values() {
 
 #[test]
 fn all_game_and_task_helpers_are_strict() {
-    for game in ["spin", "scratch", "math"] {
+    for game in ["spin", "scratch", "math", "runner"] {
         assert!(
             Args::try_parse_from(["ncell", "game", game, "--count", "all", "--delay", "1.5s"])
                 .is_ok()
@@ -291,7 +291,7 @@ fn json_is_available_on_every_command() {
         vec!["plans", "search", "Super", "--category", "66"],
         vec!["plans"],
         vec!["sms", "send-free", "9812345678", "Hello"],
-        vec!["plans", "categories"],
+        vec!["plans", "1256"],
         vec!["plans", "subscribe", "1225"],
         vec!["refresh"],
         vec!["game", "check-in"],
@@ -300,6 +300,7 @@ fn json_is_available_on_every_command() {
         vec!["game", "spin"],
         vec!["game", "scratch"],
         vec!["game", "math"],
+        vec!["game", "runner"],
         vec!["game", "claim-task", "1,2,3"],
     ] {
         let args = Args::try_parse_from(std::iter::once("ncell").chain(command).chain(["--json"]))
@@ -350,4 +351,49 @@ fn update_flag_and_command_are_parsed() {
     assert!(args.update);
     let args = Args::try_parse_from(["ncell", "update"]).unwrap();
     assert!(matches!(args.command, Some(Command::Update)));
+}
+
+#[test]
+fn task_countdown_writes_remaining_time_and_clears_line() {
+    let mut empty = Vec::new();
+    wait_with_countdown_to(Duration::ZERO, "Claiming task 1 in", 5, &mut empty).unwrap();
+    assert!(empty.is_empty());
+
+    let mut buffer = Vec::new();
+    wait_with_countdown_to(
+        Duration::from_millis(120),
+        "Claiming task 1 in",
+        5,
+        &mut buffer,
+    )
+    .unwrap();
+    let output = String::from_utf8(buffer).unwrap();
+    assert!(output.contains("\rClaiming task 1 in "));
+    assert!(output.contains("s"));
+    assert!(output.ends_with(&format!("\r{:58}\r", "")));
+}
+
+#[test]
+fn runner_summary_formats_completed_and_crashed_runs() {
+    assert_eq!(
+        runner_summary(&json!({
+            "cleared_finish": true,
+            "xp_earned": 500,
+            "total_coins": 48,
+            "total_bonus": 5,
+            "stats": { "game_tokens": 235, "weekly_points": 600 }
+        })),
+        "Runner completed | XP 500 | Coins 48 | Bonus 5 | Tokens 235 | Weekly 600"
+    );
+    assert_eq!(
+        runner_summary(&json!({
+            "cleared_finish": false,
+            "crashed": true,
+            "xp_earned": 120,
+            "total_coins": 21,
+            "total_bonus": 0,
+            "stats": { "game_tokens": 235, "weekly_points": 220 }
+        })),
+        "Runner crashed | XP 120 | Coins 21 | Bonus 0 | Tokens 235 | Weekly 220"
+    );
 }

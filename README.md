@@ -13,7 +13,8 @@
 ## Example
 
 ```sh
-ncell plans search "SMS" --category 50 --sort price
+ncell plans search "SMS" --sort price
+ncell plans 1256
 ```
 
 ### Output
@@ -26,6 +27,15 @@ ID      Plan                             Price    Validity
 986     28 Day: 300 All Net SMS         Rs. 98      28 DAY
 987     28 Day : 850 All Net SMS       Rs. 125      28 DAY
 ```
+
+## Features
+
+- **Account & Profile**: `balance`, `profile` (grouped Account, SIM & Plan, PIN/PUK, Secondary Numbers, Linked Accounts), `account`
+- **Plans & SIM**: `plans`, `plans search`, `plans subscribe`, `sim services`, `sim unsubscribe`, `sim payg <enable|disable>`, `sim block`
+- **Usage & Logs**: `usage` (`details` with OTP-verified CDR), `history packs|recharge|transfer|missed-calls`
+- **Loans, Money & Recharge**: `saapati`, `transfer` (Balance Transfer & Credit Me), `gift` (`list`, `send`, `vouchers`, `activate`, `history`), `recharge` (`info`, `card`, `online`)
+- **Loyalty, Messaging & More**: `rewardz` (`status`, `offers`, `redeem`, `history`, `expiring`), `sms send-free`, `game`, `centers`, `script`
+- **Safety & Automation**: `--dry-run`, `--yes`, `--json`, and interactive shell completion (`ncell`) everywhere
 
 ## Interactive mode
 
@@ -58,11 +68,11 @@ Install a specific version or in a specific folder:
 
 **Linux / macOS**
 ```sh
-curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/ncell-cli/main/install.sh | NCELL_VERSION=v0.5.6 sh
+curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/ncell-cli/main/install.sh | NCELL_VERSION=v0.6.0 sh
 ```
 **Windows**
 ```powershell
-$env:NCELL_VERSION = 'v0.5.6'; irm https://raw.githubusercontent.com/rohityadav-sas/ncell-cli/main/install.ps1 | iex
+$env:NCELL_VERSION = 'v0.6.0'; irm https://raw.githubusercontent.com/rohityadav-sas/ncell-cli/main/install.ps1 | iex
 ```
 
 `NCELL_INSTALL_DIR` changes the install folder in both scripts. On Linux and macOS it must be an absolute path; on Windows, relative paths are converted to full paths before installation.

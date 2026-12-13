@@ -39,31 +39,19 @@ pub(super) enum ScriptCommand {
     /// Run a script
     Run { file: PathBuf },
 }
-const EXAMPLE: &str = r#"# Daily rewards
+const EXAMPLE: &str = r#"# Daily check-in and link tasks
 ncell game check-in
 ncell game claim-task 1,2,3,4,5,6,7,8
 
-# Spinner reward
-ncell game spin --count 5
-ncell game claim-task 22
+# Spend all tokens on Ncell Runner (highest XP per token: up to 500 XP / 20 tokens)
+ncell game runner --count all
 
-# Scratch card reward
-ncell game scratch --count 4
-ncell game claim-task 23
+# Claim completed milestone tasks (e.g. Game Warrior +50 tokens, Weekly Gamer +200 XP, Streaks)
+ncell game claim-task all
 
-# Math reward
-ncell game math --count 1
-ncell game claim-task 26
-
-# Game Warrior reward
-ncell game claim-task 18
-
-# Math Genius reward
-ncell game math --count 4
-ncell game claim-task 24
-
-# Spend remaining tokens
-ncell game spin --count all
+# Spend bonus tokens earned from milestones on additional Runner games
+ncell game runner --count all
+ncell game claim-task all
 
 # Final checks
 ncell game status

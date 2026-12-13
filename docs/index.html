@@ -346,7 +346,7 @@
                 <span>ncell-cli</span>
             </a>
 
-            <span class="version" data-package-version>v0.5.6</span>
+            <span class="version" data-package-version>v0.6.0</span>
 
             <div class="header-center">
                 <button id="search-btn" class="search-btn" type="button" aria-label="Search documentation"
@@ -408,6 +408,16 @@
             <a href="#balance"><svg class="ico" aria-hidden="true">
                     <use href="#i-wallet" />
                 </svg><span>Balance and profile</span></a>
+            <p class="nav-title">SIM &amp; Usage</p>
+            <a href="#sim"><svg class="ico" aria-hidden="true">
+                    <use href="#i-terminal" />
+                </svg><span>SIM services and PAYG</span></a>
+            <a href="#usage"><svg class="ico" aria-hidden="true">
+                    <use href="#i-list-filter" />
+                </svg><span>Usage and CDR</span></a>
+            <a href="#history"><svg class="ico" aria-hidden="true">
+                    <use href="#i-list-filter" />
+                </svg><span>History and missed calls</span></a>
             <p class="nav-title">Plans</p>
             <a href="#plans"><svg class="ico" aria-hidden="true">
                     <use href="#i-tag" />
@@ -418,10 +428,29 @@
             <a href="#subscribe"><svg class="ico" aria-hidden="true">
                     <use href="#i-credit-card" />
                 </svg><span>Subscribe to a plan</span></a>
-            <p class="nav-title">SMS</p>
+            <p class="nav-title">Money &amp; Gifts</p>
+            <a href="#saapati"><svg class="ico" aria-hidden="true">
+                    <use href="#i-credit-card" />
+                </svg><span>Ncell Saapati</span></a>
+            <a href="#transfer"><svg class="ico" aria-hidden="true">
+                    <use href="#i-refresh-cw" />
+                </svg><span>Balance transfer</span></a>
+            <a href="#gift"><svg class="ico" aria-hidden="true">
+                    <use href="#i-tag" />
+                </svg><span>Gift a pack</span></a>
+            <a href="#recharge"><svg class="ico" aria-hidden="true">
+                    <use href="#i-credit-card" />
+                </svg><span>Recharge</span></a>
+            <p class="nav-title">Loyalty &amp; Services</p>
+            <a href="#rewardz"><svg class="ico" aria-hidden="true">
+                    <use href="#i-wallet" />
+                </svg><span>Ncell Rewardz</span></a>
             <a href="#sms"><svg class="ico" aria-hidden="true">
                     <use href="#i-message-square" />
                 </svg><span>Send free SMS</span></a>
+            <a href="#centers"><svg class="ico" aria-hidden="true">
+                    <use href="#i-info" />
+                </svg><span>Ncell Centers</span></a>
             <p class="nav-title">Games</p>
             <a href="#games"><svg class="ico" aria-hidden="true">
                     <use href="#i-terminal" />
@@ -486,7 +515,7 @@
                         aria-hidden="true">
                         <use href="#i-download" />
                     </svg><span>Download
-                        <span data-package-version>v0.5.6</span></span></a>
+                        <span data-package-version>v0.6.0</span></span></a>
             </div>
 
             <nav class="cards" aria-label="Popular topics">
@@ -554,10 +583,10 @@
                 folder. </p>
 
             <pre
-                data-lang="Shell"><code>curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/ncell-cli/main/install.sh | NCELL_VERSION=v0.5.6 sh</code></pre>
+                data-lang="Shell"><code>curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/ncell-cli/main/install.sh | NCELL_VERSION=v0.6.0 sh</code></pre>
 
             <pre
-                data-lang="PowerShell"><code>$env:NCELL_VERSION = 'v0.5.6'; irm https://raw.githubusercontent.com/rohityadav-sas/ncell-cli/main/install.ps1 | iex</code></pre>
+                data-lang="PowerShell"><code>$env:NCELL_VERSION = 'v0.6.0'; irm https://raw.githubusercontent.com/rohityadav-sas/ncell-cli/main/install.ps1 | iex</code></pre>
 
             <h3>Updating</h3>
             <p>
@@ -686,65 +715,40 @@
 
             <h3>View your profile</h3>
             <p>
-                Show the account number, name, SIM type, status, plan and
-                payment mode.
+                Show grouped sections for <strong>Account</strong>,
+                <strong>SIM &amp; Plan</strong>, <strong>PIN / PUK</strong>,
+                <strong>Secondary Numbers</strong>, and <strong>Linked Accounts</strong>.
             </p>
             <pre data-lang="Shell"><code>ncell profile</code></pre>
 
             <h2 id="plans">Plans and categories</h2>
 
-            <h3>Browse plans</h3>
-            <p>List plans in the default category <code>66</code>.</p>
+            <h3>Browse all plans</h3>
+            <p>
+                List <strong>Best Offers</strong> and all available plans grouped by category
+                (<code>DATA &amp; VOICE</code>, <code>SMS</code>, <code>VOICE</code>).
+                Results are cached locally for 5 minutes; pass <code>--refresh</code> to fetch fresh data immediately.
+            </p>
             <pre data-lang="Shell"><code>ncell plans</code></pre>
 
-            <h3>List categories</h3>
-            <p>Find the available category IDs.</p>
-            <pre data-lang="Shell"><code>ncell plans categories</code></pre>
-
-            <div class="table-wrap">
-                <table>
-                    <thead>
-                        <tr>
-                            <th>Category</th>
-
-                            <th>Type</th>
-                        </tr>
-                    </thead>
-
-                    <tbody>
-                        <tr>
-                            <td>50</td>
-
-                            <td>SMS</td>
-                        </tr>
-
-                        <tr>
-                            <td>61</td>
-
-                            <td>Voice</td>
-                        </tr>
-
-                        <tr>
-                            <td>66</td>
-
-                            <td>Data &amp; Voice (default)</td>
-                        </tr>
-                    </tbody>
-                </table>
-            </div>
+            <h3>Inspect a plan's full details</h3>
+            <p>Pass a plan ID to view its offer badge, price, validity, subscription code, and full description.</p>
+            <pre data-lang="Shell"><code>ncell plans 1256</code></pre>
 
             <h3>View a specific category</h3>
             <p>
-                List plans in category <code>61 (Voice)</code>. Use the
-                category ID from the category list from
-                <code>ncell plans categories</code>.
+                Optionally pass <code>--category &lt;id&gt;</code> (for example <code>66</code> for Data &amp; Voice,
+                <code>61</code> for Voice, or <code>50</code> for SMS) to list only one category.
             </p>
             <pre data-lang="Shell"><code>ncell plans --category 61</code></pre>
 
             <h2 id="searching">Search and sorting</h2>
-            <h3>Search within a category</h3>
-            <p>Search for SMS plans in category 50.</p>
-            <pre data-lang="Shell"><code>ncell plans search "SMS" --category 50</code></pre>
+            <h3>Search across all plans</h3>
+            <p>
+                Search by phrase across plan IDs, names, prices, validities, offers, and descriptions with
+                matching text highlighted. Pass <code>--category &lt;id&gt;</code> to narrow to one category.
+            </p>
+            <pre data-lang="Shell"><code>ncell plans search "1 day"</code></pre>
 
             <h3>Search and sort by price</h3>
             <p>Find matching plans, ordered by price from low to high.</p>
@@ -778,28 +782,110 @@
 
             <h2 id="subscribe">Subscribe to a plan</h2>
             <h3>Find a plan</h3>
-            <p>List plans in the category and note the plan ID you want.</p>
-            <pre data-lang="Shell"><code>ncell plans --category 50</code></pre>
+            <p>List or search plans and note the plan ID you want (inspect details with <code>ncell plans &lt;id&gt;</code>).</p>
+            <pre data-lang="Shell"><code>ncell plans search "100"</code></pre>
 
             <h3>Subscribe</h3>
             <p>
-                Use the plan ID and its category. Paid packs deduct money
-                from your balance, so the command shows the name and price
-                and asks for confirmation. Use <code>--yes</code> to skip it
-                (useful in scripts), or <code>--dry-run</code> to inspect what
-                would be purchased without spending anything.
+                Pass the plan ID directly. Paid packs deduct money from your
+                balance, so the command shows the name and price and asks for
+                confirmation. Use <code>--yes</code> to skip it (useful in
+                scripts), or <code>--dry-run</code> to inspect what would be
+                purchased without spending anything.
             </p>
-            <pre data-lang="Shell"><code>ncell plans subscribe 984 --category 50</code></pre>
+            <pre data-lang="Shell"><code>ncell plans subscribe 984 --dry-run</code></pre>
 
             <p>
-                The plan ID is a required positional argument. Use a
-                category ID from the category list;
-                <code>--category</code> defaults to <code>66</code>.
+                The plan ID is a required positional argument.
+                <code>--category</code> is optional; omitting it resolves the plan across all categories automatically.
             </p>
+
+            <h2 id="sim">SIM services and PAYG</h2>
+            <p>
+                Inspect active VAS subscriptions, unsubscribe services, toggle
+                Pay-As-You-Go mobile data, or submit a SIM block ticket.
+                Mutations support <code>--dry-run</code> and <code>--yes</code>.
+            </p>
+            <pre data-lang="Shell"><code>ncell sim services
+ncell sim unsubscribe &lt;code-or-name&gt; --dry-run
+ncell sim payg disable
+ncell sim block --reason "Lost phone" --alt-number 98XXXXXXXX --doc-type Citizenship --doc-id 12345 --address Kathmandu --dry-run</code></pre>
+
+            <h2 id="usage">Usage and CDR details</h2>
+            <p>
+                View usage totals across 1–30 days, or pull OTP-verified itemized
+                CDR usage records filtered by type.
+            </p>
+            <pre data-lang="Shell"><code>ncell usage --days 7
+ncell usage details --days 7 --category data</code></pre>
+
+            <h2 id="history">History and missed calls</h2>
+            <p>
+                View pack subscription history, recharge logs, balance transfer
+                logs, and missed call alerts.
+            </p>
+            <pre data-lang="Shell"><code>ncell history packs --days 30
+ncell history recharge
+ncell history transfer
+ncell history missed-calls</code></pre>
+
+            <h2 id="saapati">Ncell Saapati</h2>
+            <p>
+                List available loan tiers or apply for balance, data, voice, or
+                SMS loans. Supports <code>--dry-run</code> and <code>--yes</code>.
+            </p>
+            <pre data-lang="Shell"><code>ncell saapati list
+ncell saapati apply 40 --category balance --dry-run</code></pre>
+
+            <h2 id="transfer">Balance transfer and Credit Me</h2>
+            <p>
+                Send main balance (OTP-verified) or send/respond to Credit Me
+                balance requests.
+            </p>
+            <pre data-lang="Shell"><code>ncell transfer send 98XXXXXXXX 50 --dry-run
+ncell transfer request 98XXXXXXXX 50
+ncell transfer requests
+ncell transfer respond &lt;id&gt; accept</code></pre>
+
+            <h2 id="gift">Gift a pack and vouchers</h2>
+            <p>
+                Browse giftable packs, send gifts from main balance or an
+                online gateway, list received vouchers, activate vouchers, or
+                inspect gift history.
+            </p>
+            <pre data-lang="Shell"><code>ncell gift list --type data --sort price
+ncell gift send 98XXXXXXXX &lt;id&gt; --message "Enjoy!" --dry-run
+ncell gift vouchers
+ncell gift activate &lt;code&gt;
+ncell gift history --kind sent</code></pre>
+
+            <h2 id="recharge">Recharge</h2>
+            <p>
+                Inspect recharge limits and payment gateways, redeem scratch
+                card PINs, or initiate an online wallet recharge.
+            </p>
+            <pre data-lang="Shell"><code>ncell recharge info
+ncell recharge card 1234567890123456 --dry-run
+ncell recharge online 100 --gateway esewa --dry-run</code></pre>
+
+            <h2 id="rewardz">Ncell Rewardz</h2>
+            <p>
+                Check loyalty tier and points balance, browse offers, redeem
+                points, and track points history or upcoming expirations.
+            </p>
+            <pre data-lang="Shell"><code>ncell rewardz status
+ncell rewardz offers
+ncell rewardz redeem &lt;offer-id&gt; --dry-run
+ncell rewardz history --type earn
+ncell rewardz expiring --months 3</code></pre>
 
             <h2 id="sms">Send Free SMS</h2>
 
             <pre data-lang="Shell"><code>ncell sms send-free 98XXXXXXXX "Hello"</code></pre>
+
+            <h2 id="centers">Ncell Centers</h2>
+            <p>Search Ncell Center locations, opening hours, contacts, and coordinates.</p>
+            <pre data-lang="Shell"><code>ncell centers Kathmandu</code></pre>
 
             <h2 id="games">Game rewards</h2>
 
@@ -1072,7 +1158,52 @@ ncell game ranks
                                 <tr>
                                     <td><code>profile</code></td>
 
-                                    <td>Profile summary</td>
+                                    <td>Grouped profile, plan, PIN/PUK, and linked account summary</td>
+                                </tr>
+                                <tr>
+                                    <td><code>usage</code></td>
+
+                                    <td><code>[--days 1..30]</code> — usage summary (default 7 days)</td>
+                                </tr>
+                                <tr>
+                                    <td><code>usage details</code></td>
+
+                                    <td><code>[--days N] [--category all|data|voice|sms] [--otp &lt;code&gt;] [--page N] [--limit N]</code></td>
+                                </tr>
+                                <tr>
+                                    <td><code>history packs</code></td>
+
+                                    <td><code>[--days 1..90] [--page N] [--limit N]</code></td>
+                                </tr>
+                                <tr>
+                                    <td><code>history recharge|transfer|missed-calls</code></td>
+
+                                    <td>Recharge logs, transfer logs, or missed call alerts</td>
+                                </tr>
+                                <tr>
+                                    <td><code>sim services</code></td>
+
+                                    <td>List active plans, VAS, and digital VAS</td>
+                                </tr>
+                                <tr>
+                                    <td><code>sim unsubscribe</code></td>
+
+                                    <td><code>&lt;code-or-name&gt; [--yes] [--dry-run]</code></td>
+                                </tr>
+                                <tr>
+                                    <td><code>sim payg</code></td>
+
+                                    <td><code>&lt;enable|disable&gt; [--yes] [--dry-run]</code></td>
+                                </tr>
+                                <tr>
+                                    <td><code>sim block</code></td>
+
+                                    <td><code>--reason &lt;text&gt; --alt-number &lt;num&gt; --doc-type &lt;type&gt; --doc-id &lt;id&gt; --address &lt;addr&gt; [--yes] [--dry-run]</code></td>
+                                </tr>
+                                <tr>
+                                    <td><code>centers</code></td>
+
+                                    <td><code>[query]</code> — search Ncell Center locations</td>
                                 </tr>
                             </tbody>
                         </table>
@@ -1100,14 +1231,17 @@ ncell game ranks
 
                                     <td>
                                         <code>[--category &lt;id&gt;] [--sort
-                                                &lt;keys&gt;]</code>
+                                                &lt;keys&gt;] [--refresh]</code>
                                     </td>
                                 </tr>
 
                                 <tr>
-                                    <td><code>plans categories</code></td>
+                                    <td><code>plans &lt;plan-id&gt;</code></td>
 
-                                    <td>List plan categories</td>
+                                    <td>
+                                        <code>[--category &lt;id&gt;] [--refresh]</code>
+                                        — show full plan details and description
+                                    </td>
                                 </tr>
 
                                 <tr>
@@ -1116,7 +1250,7 @@ ncell game ranks
                                     <td>
                                         <code>&lt;keyword&gt; [--category
                                                 &lt;id&gt;] [--sort
-                                                &lt;keys&gt;]</code>
+                                                &lt;keys&gt;] [--refresh]</code>
                                     </td>
                                 </tr>
 
@@ -1128,6 +1262,101 @@ ncell game ranks
                                                 &lt;id&gt;] [--yes]
                                                 [--dry-run]</code>
                                     </td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </section>
+
+                <section class="code-section" aria-labelledby="commands-money">
+                    <div class="code-heading">
+                        <h3 id="commands-money">Loans, Transfers, Gifts &amp; Recharge</h3>
+                    </div>
+
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th scope="col">Command</th>
+                                    <th scope="col">Arguments / options</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr>
+                                    <td><code>saapati [list]</code></td>
+                                    <td><code>[--type balance|data|voice|sms]</code> — list loan options</td>
+                                </tr>
+                                <tr>
+                                    <td><code>saapati apply</code></td>
+                                    <td><code>&lt;amount-or-id&gt; [--category balance|data|voice|sms] [--yes] [--dry-run]</code></td>
+                                </tr>
+                                <tr>
+                                    <td><code>transfer send</code></td>
+                                    <td><code>&lt;number&gt; &lt;amount&gt; [--otp &lt;code&gt;] [--yes] [--dry-run]</code></td>
+                                </tr>
+                                <tr>
+                                    <td><code>transfer request</code></td>
+                                    <td><code>&lt;number&gt; &lt;amount&gt; [--yes] [--dry-run]</code></td>
+                                </tr>
+                                <tr>
+                                    <td><code>transfer requests</code></td>
+                                    <td>List incoming Credit Me balance requests</td>
+                                </tr>
+                                <tr>
+                                    <td><code>transfer respond</code></td>
+                                    <td><code>&lt;id&gt; &lt;accept|reject&gt; [--yes] [--dry-run]</code></td>
+                                </tr>
+                                <tr>
+                                    <td><code>gift list</code></td>
+                                    <td><code>[--type all|data|voice|sms] [--sort price|validity|name] [--desc]</code></td>
+                                </tr>
+                                <tr>
+                                    <td><code>gift send</code></td>
+                                    <td><code>&lt;number&gt; &lt;id&gt; [--from &lt;name&gt;] [--message &lt;text&gt;] [--online &lt;gateway&gt;] [--yes] [--dry-run]</code></td>
+                                </tr>
+                                <tr>
+                                    <td><code>gift vouchers</code></td>
+                                    <td>List received gift vouchers</td>
+                                </tr>
+                                <tr>
+                                    <td><code>gift activate</code></td>
+                                    <td><code>&lt;code&gt; [--yes] [--dry-run]</code></td>
+                                </tr>
+                                <tr>
+                                    <td><code>gift history</code></td>
+                                    <td><code>[--kind sent|received] [--desc]</code></td>
+                                </tr>
+                                <tr>
+                                    <td><code>recharge info</code></td>
+                                    <td>Show quick amounts, limits, and payment gateways</td>
+                                </tr>
+                                <tr>
+                                    <td><code>recharge card</code></td>
+                                    <td><code>&lt;pin&gt; [--number &lt;num&gt;] [--yes] [--dry-run]</code></td>
+                                </tr>
+                                <tr>
+                                    <td><code>recharge online</code></td>
+                                    <td><code>&lt;amount&gt; [--gateway &lt;gw&gt;] [--number &lt;num&gt;] [--yes] [--dry-run]</code></td>
+                                </tr>
+                                <tr>
+                                    <td><code>rewardz [status]</code></td>
+                                    <td>Loyalty tier, card, and points balance</td>
+                                </tr>
+                                <tr>
+                                    <td><code>rewardz offers</code></td>
+                                    <td><code>[--type &lt;id&gt;] [--start N] [--limit N]</code></td>
+                                </tr>
+                                <tr>
+                                    <td><code>rewardz redeem</code></td>
+                                    <td><code>&lt;id&gt; [--yes] [--dry-run]</code></td>
+                                </tr>
+                                <tr>
+                                    <td><code>rewardz history</code></td>
+                                    <td><code>[--type all|earn|burn] [--start N] [--limit N]</code></td>
+                                </tr>
+                                <tr>
+                                    <td><code>rewardz expiring</code></td>
+                                    <td><code>[--months N] [--start N] [--limit N]</code></td>
                                 </tr>
                             </tbody>
                         </table>
@@ -1364,7 +1593,7 @@ ncell game ranks
 
         <footer class="page-footer">
             <p>
-                ncell-cli <span data-package-version>v0.5.6</span>
+                ncell-cli <span data-package-version>v0.6.0</span>
                 <span class="footer-dot">·</span> MIT licensed
             </p>
 

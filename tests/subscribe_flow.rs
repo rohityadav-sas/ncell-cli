@@ -34,7 +34,7 @@ fn subscribe_uses_saved_device_and_catalog_metadata_and_never_retries_rejection(
                     "deviceId":"saved-device", "msisdn":"9812345678", "subscriptionCode":"5021027",
                     "productName":"FREE 100MB_NcellApp", "ncellProductName":"FREE 100MB_NcellApp", "productPrice":"0.00"
                 },
-                "requestHeader":{"action":"SUBSCRIBE","deviceId":"saved-device","appVersion":"8.2.1.0"}
+                "requestHeader":{"action":"SUBSCRIBE","deviceId":"saved-device","appVersion":"8.4.0.0"}
             })))
             .with_status(if reply["responseHeader"]["responseDescDisplay"] == "BIL2006" { 400 } else { 200 })
             .with_body(reply.to_string()).expect(1).create();

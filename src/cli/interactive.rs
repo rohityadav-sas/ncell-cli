@@ -25,11 +25,7 @@ use std::{
     cell::Cell,
     io::{self, IsTerminal, Write},
     process::Stdio,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    },
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -366,60 +362,43 @@ impl CategoryCache {
             };
             let result = (|| {
                 let (msisdn, token) = snapshot()?;
-                let response = match client.categories(&msisdn, &token) {
-                    Err(Error::Api {
-                        status: 401, code, ..
-                    }) if code == "LGN2001" => {
-                        rotate_once()?;
-                        let (msisdn, token) = snapshot()?;
-                        client
-                            .categories(&msisdn, &token)
-                            .map_err(|error| error.to_string())?
-                    }
-                    response => response.map_err(|error| error.to_string())?,
-                };
                 if pack_mode {
-                    let categories = completion::supported_category_ids(&response)?;
-                    let total = categories.len();
-                    let _ = sender.send(CacheEvent::Progress {
-                        completed: 0,
-                        total,
-                    });
-                    // Plans use fresh snapshot tokens with no locks held, so
-                    // concurrent fetches never block each other or the UI.
-                    let (msisdn, token) = snapshot()?;
-                    let fetched = std::thread::scope(|scope| {
-                        let completed = Arc::new(AtomicUsize::new(0));
-                        let handles = categories
-                            .into_iter()
-                            .map(|category| {
-                                let client = client.clone();
-                                let msisdn = msisdn.clone();
-                                let token = token.clone();
-                                let completed = Arc::clone(&completed);
-                                let sender = sender.clone();
-                                scope.spawn(move || {
-                                    let result = client
-                                        .search_plans(&msisdn, &token, category, "")
-                                        .map(|response| (category, response))
-                                        .map_err(|error| error.to_string());
-                                    let completed = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                                    let _ = sender.send(CacheEvent::Progress { completed, total });
-                                    result
-                                })
-                            })
-                            .collect::<Vec<_>>();
-                        handles
-                            .into_iter()
-                            .map(|handle| {
-                                handle
-                                    .join()
-                                    .map_err(|_| "Could not load packs".to_owned())?
-                            })
-                            .collect::<std::result::Result<Vec<_>, String>>()
-                    })?;
-                    completion::merge_fetched_packs(fetched).map(|values| Loaded { values })
+                    if let Some(cached) =
+                        super::load_cached_plans(&msisdn, super::PLAN_SEARCH_CACHE_TTL_SECS)
+                    {
+                        return completion::packs_from_catalog(&cached)
+                            .map(|values| Loaded { values });
+                    }
+                    let on_progress = |completed, total, _: &str| {
+                        let _ = sender.send(CacheEvent::Progress { completed, total });
+                    };
+                    let catalog = match client.category_plans_all(&msisdn, &token, on_progress) {
+                        Err(Error::Api {
+                            status: 401, code, ..
+                        }) if code == "LGN2001" => {
+                            rotate_once()?;
+                            let (msisdn, token) = snapshot()?;
+                            client
+                                .category_plans_all(&msisdn, &token, on_progress)
+                                .map_err(|error| error.to_string())?
+                        }
+                        response => response.map_err(|error| error.to_string())?,
+                    };
+                    super::save_cached_plans(&msisdn, &catalog);
+                    completion::packs_from_catalog(&catalog).map(|values| Loaded { values })
                 } else {
+                    let response = match client.categories(&msisdn, &token) {
+                        Err(Error::Api {
+                            status: 401, code, ..
+                        }) if code == "LGN2001" => {
+                            rotate_once()?;
+                            let (msisdn, token) = snapshot()?;
+                            client
+                                .categories(&msisdn, &token)
+                                .map_err(|error| error.to_string())?
+                        }
+                        response => response.map_err(|error| error.to_string())?,
+                    };
                     completion::categories(&response).map(|values| Loaded { values })
                 }
             })();
@@ -721,7 +700,9 @@ impl Editor {
         self.input
             .replace_range(completion.replace.clone(), &item.value);
         self.cursor = completion.replace.start + item.value.len();
-        if let Some(category) = item.subscription_category {
+        if let Some(category) = item.subscription_category
+            && self.input.contains("subscribe")
+        {
             let option = format!(" --category {category}");
             self.input.insert_str(self.cursor, &option);
             self.cursor += option.len();

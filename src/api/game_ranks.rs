@@ -1,106 +1,114 @@
 use crate::error::{Error, Result};
-use scraper::{ElementRef, Html, Selector};
 use serde_json::{Value, json};
 
-pub(super) fn fetch(web: &reqwest::blocking::Client) -> Result<Value> {
-    let html = web
-        .get(super::game_endpoint("ranks.php"))
-        .send()
-        .map_err(Error::from_http)?
-        .error_for_status()
-        .map_err(Error::from_http)?
-        .text()
-        .map_err(Error::from_http)?;
-    parse(&html)
+pub(super) fn fetch(session: &super::check_in::GameSession) -> Result<Value> {
+    fetch_at(session, &super::game_endpoint("api/leaderboard.php"))
 }
 
-macro_rules! sel {
-    ($css:literal) => {{
-        static S: std::sync::LazyLock<scraper::Selector> =
-            std::sync::LazyLock::new(|| scraper::Selector::parse($css).unwrap());
-        &*S
-    }};
+fn fetch_at(session: &super::check_in::GameSession, endpoint: &str) -> Result<Value> {
+    let (status, data) = session.api_get(endpoint, "Game website")?;
+    if !(200..300).contains(&status) || data["success"] != true {
+        return Err(Error::CheckIn {
+            message: super::check_in::clean_message(
+                data["message"]
+                    .as_str()
+                    .or_else(|| data["error"].as_str())
+                    .unwrap_or("Failed to load leaderboard"),
+            ),
+            status,
+            response: Box::new(data),
+        });
+    }
+    parse_leaderboard(&data)
 }
 
-fn text(root: ElementRef<'_>, selector: &Selector) -> String {
-    root.select(selector)
-        .next()
-        .map(|element| {
-            element
-                .text()
-                .collect::<String>()
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .unwrap_or_default()
-}
-
-fn number(text: &str) -> Value {
-    text.trim()
-        .trim_start_matches('#')
-        .replace(',', "")
-        .parse::<u64>()
-        .map(Value::from)
-        .unwrap_or(Value::Null)
-}
-
-fn parse(html: &str) -> Result<Value> {
-    let document = Html::parse_document(html);
-    let root = document.root_element();
-    if text(root, sel!("h1")) != "Leaderboard" {
+fn parse_leaderboard(data: &Value) -> Result<Value> {
+    if data["success"] != true {
         return Err(Error::InvalidResponse);
     }
-    let performance = root
-        .select(sel!(".glass-card"))
-        .find(|card| card.text().any(|value| value.trim() == "Your Performance"))
-        .map(|card| {
-            let stats: Vec<_> = card
-                .select(sel!(".font-800"))
-                .map(|element| number(&element.text().collect::<String>()))
-                .collect();
+
+    let week_info = &data["week_info"];
+    let range_label = week_info["range_label"].as_str().unwrap_or("");
+    let week_num = week_info["week_number"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| week_info["week_number"].as_u64().map(|n| n.to_string()))
+        .unwrap_or_default();
+    let week = match (week_num.is_empty(), range_label.is_empty()) {
+        (false, false) => format!("Week {week_num} • {range_label}"),
+        (false, true) => format!("Week {week_num}"),
+        (true, false) => range_label.to_owned(),
+        (true, true) => String::new(),
+    };
+
+    let performance = data
+        .get("my_performance")
+        .filter(|value| value.is_object())
+        .map(|my| {
             json!({
-                "rank": number(&text(card, sel!(".rank-hero"))),
-                "points": stats.first(),
-                "tokens": stats.get(1),
-                "streak_days": stats.get(2),
-                "period": text(card, sel!(".justify-between > span:last-child")),
+                "rank": my["rank"],
+                "points": my["weekly_points"],
+                "tokens": my["game_tokens"],
+                "streak_days": my["days_active"],
+                "period": range_label,
             })
         });
-    let last_week = root.select(sel!(".last-week-card")).next().map(|card| {
-        json!({
-            "rank": number(&text(card, sel!(".rank-hero-purple"))),
-            "points": number(&text(card, sel!(".font-800"))),
-            "prize": text(card, sel!(".rank-hero")),
-            "period": text(card, sel!(".justify-between > span:last-child")),
-        })
-    });
-    let players: Vec<_> = root
-        .select(sel!(".space-y-2 > div"))
-        .filter_map(|row| {
-            let rank = number(&text(row, sel!("span.font-900")));
-            if rank.is_null() {
-                return None;
-            }
-            Some(json!({
-                "rank": rank,
-                "number": text(row, sel!(".truncate")),
-                "activity": text(row, sel!(".text-xs.text-gray-400")),
-                "points": number(&text(row, sel!(".text-right .font-900"))),
-            }))
-        })
-        .collect();
-    let prizes: Vec<_> = root
-        .select(sel!(".divide-y > div"))
-        .map(|row| {
+
+    let last_week = data["last_week_info"]
+        .get("performance")
+        .filter(|value| value.is_object())
+        .map(|lw| {
+            let prize = match &lw["prize"] {
+                Value::String(s) => s.as_str(),
+                Value::Object(map) => map.get("amount").and_then(Value::as_str).unwrap_or("-"),
+                _ => "-",
+            };
             json!({
-                "ranks": text(row, sel!(".text-white.font-semibold")),
-                "reward": text(row, sel!(".text-right .leading-none")),
+                "rank": lw["rank"],
+                "points": lw["points"],
+                "prize": prize,
+                "period": data["last_week_info"]["range_label"].as_str().unwrap_or(""),
+            })
+        });
+
+    let prizes: Vec<Value> = data["prize_tiers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|tier| {
+            json!({
+                "ranks": tier["rank"],
+                "reward": tier["amount"],
             })
         })
         .collect();
+
+    let players: Vec<Value> = data["top_users"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|user| {
+            let activity = match user["check_ins"].as_u64() {
+                Some(1) => "1 day active".to_owned(),
+                Some(n) => format!("{n} days active"),
+                None => String::new(),
+            };
+            let points = if !user["weekly_points"].is_null() {
+                &user["weekly_points"]
+            } else {
+                &user["checkin_points"]
+            };
+            json!({
+                "rank": user["rank"],
+                "number": user["masked_number"],
+                "activity": activity,
+                "points": points,
+            })
+        })
+        .collect();
+
     Ok(json!({
-        "week": text(root, sel!(".sticky p")).split('•').next().unwrap_or("").trim(),
+        "week": week,
         "performance": performance,
         "last_week": last_week,
         "prizes": prizes,

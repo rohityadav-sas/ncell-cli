@@ -226,7 +226,9 @@ impl Completer {
         }
         if let Some(arg) = expecting {
             let value = inline_flag.map_or(prefix, |(_, value)| value);
-            result.needs_categories = (explicit || !value.is_empty()) && arg.get_id() == "category";
+            result.needs_categories = (explicit || !value.is_empty())
+                && arg.get_id() == "category"
+                && arg.get_possible_values().is_empty();
             result.sort_hint = arg.get_id() == "sort";
             result.hint = Some(value_hint(arg));
             if explicit || !value.is_empty() {
@@ -281,8 +283,10 @@ impl Completer {
         } else if command.is_subcommand_required_set() && !path.is_empty() && prefix.is_empty() {
             result.hint = Some("Choose a subcommand".into());
         }
+        let inspecting_plan_id =
+            path == ["plans"] && !prefix.is_empty() && prefix.chars().all(|ch| ch.is_ascii_digit());
         if current_arg.is_some_and(|arg| arg.get_id() == "id")
-            && path == ["plans", "subscribe"]
+            && (path == ["plans", "subscribe"] || inspecting_plan_id)
             && visible
             && !prefix.starts_with('-')
         {
@@ -393,11 +397,29 @@ fn repeatable(arg: &Arg) -> bool {
 }
 fn valid_value(arg: &Arg, value: &str) -> bool {
     match arg.get_id().as_str() {
-        "number" => ncell_cli::auth::normalize_number(value).is_ok(),
-        "category" => value.parse::<u64>().is_ok(),
-        "sort" => value
-            .split(',')
-            .all(|part| super::super::parse_sort(part).is_ok()),
+        "number" | "alt_number" => ncell_cli::auth::normalize_number(value).is_ok(),
+        "offer_type" | "start" | "months" => value.parse::<u64>().is_ok(),
+        "category" if arg.get_possible_values().is_empty() => value.parse::<u64>().is_ok(),
+        "category" => arg
+            .get_possible_values()
+            .iter()
+            .any(|possible| possible.get_name() == value),
+        "days" => value.parse::<u64>().is_ok_and(|d| (1..=90).contains(&d)),
+        "page" => value.parse::<u64>().is_ok_and(|p| p >= 1),
+        "limit" => value.parse::<u64>().is_ok_and(|l| (1..=200).contains(&l)),
+        "amount" => value.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.0),
+        "pin" => value.len() >= 6 && value.bytes().all(|b| b.is_ascii_digit()),
+        "sort" => {
+            if !arg.get_possible_values().is_empty() {
+                arg.get_possible_values()
+                    .iter()
+                    .any(|possible| possible.get_name() == value)
+            } else {
+                value
+                    .split(',')
+                    .all(|part| super::super::parse_sort(part).is_ok())
+            }
+        }
         "count" => super::super::parse_count(value).is_ok(),
         "delay" => super::super::parse_delay(value).is_ok(),
         "ids" => value
@@ -421,10 +443,13 @@ fn argument_description(arg: &Arg) -> String {
 }
 fn value_hint(arg: &Arg) -> String {
     match arg.get_id().as_str() {
-        "sort" => "add , for another field (id:asc,price:asc,validity:asc)".into(),
-        "category" => "<category> Choose a category".into(),
+        "sort" if arg.get_possible_values().is_empty() => {
+            "add , for another field (id:asc,price:asc,validity:asc)".into()
+        }
+        "category" if arg.get_possible_values().is_empty() => "<category> Choose a category".into(),
         "count" => "<count> Positive number, or all".into(),
         "delay" => "<delay> Duration such as 1.5s, 2m, 1h".into(),
+        "days" => "<days> Number of days (e.g. 7)".into(),
         _ => format!("<{}>  ·  {}", arg.get_id(), argument_description(arg)),
     }
 }
@@ -435,12 +460,12 @@ fn value_suggestions(
     categories: &[Suggestion],
 ) -> Vec<Suggestion> {
     match arg.get_id().as_str() {
-        "category" => categories
+        "category" if arg.get_possible_values().is_empty() => categories
             .iter()
             .filter(|item| item.value.starts_with(prefix))
             .cloned()
             .collect(),
-        "sort" => {
+        "sort" if arg.get_possible_values().is_empty() => {
             let split = prefix.rfind(',').map_or(0, |index| index + 1);
             let (head, tail) = prefix.split_at(split);
             Sort::value_variants()
@@ -623,6 +648,7 @@ pub(super) fn categories(response: &serde_json::Value) -> Result<Vec<Suggestion>
 #[path = "../../../tests/unit/interactive_completion.rs"]
 mod tests;
 
+#[cfg(test)]
 pub(super) fn supported_category_ids(response: &serde_json::Value) -> Result<Vec<u64>, String> {
     let tags = response["tags"]
         .as_array()
@@ -696,6 +722,26 @@ pub(super) fn merge_fetched_packs(
         }
     }
     Ok(packs.into_values().collect())
+}
+
+pub(super) fn packs_from_catalog(catalog: &serde_json::Value) -> Result<Vec<Suggestion>, String> {
+    let packages = catalog["availablePackages"]
+        .as_array()
+        .ok_or("Invalid plans response")?;
+    let mut by_category: std::collections::BTreeMap<u64, Vec<serde_json::Value>> =
+        std::collections::BTreeMap::new();
+    for pack in packages {
+        let cat_id = pack["categoryId"]
+            .as_u64()
+            .or_else(|| pack["categoryId"].as_str().and_then(|s| s.parse().ok()))
+            .unwrap_or(DEFAULT_PLAN_CATEGORY);
+        by_category.entry(cat_id).or_default().push(pack.clone());
+    }
+    let fetched = by_category
+        .into_iter()
+        .map(|(cat, list)| (cat, serde_json::json!({ "availablePackages": list })))
+        .collect();
+    merge_fetched_packs(fetched)
 }
 
 pub(super) fn pack_suggestions(

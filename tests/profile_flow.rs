@@ -12,7 +12,7 @@ fn profile_keeps_required_version_and_omits_optional_fields() {
         .match_header("connection", Matcher::Missing)
         .match_body(Matcher::PartialJson(json!({
             "querySubscriberProfileRequest": {},
-            "requestHeader": { "action": "PROFILE", "appVersion": "8.2.1.0" },
+            "requestHeader": { "action": "PROFILE", "appVersion": "8.4.0.0" },
         })))
         .match_request(|request| {
             let body: serde_json::Value = serde_json::from_slice(request.body().unwrap()).unwrap();

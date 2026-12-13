@@ -1,9 +1,14 @@
+mod extra;
 mod interactive;
 mod script;
 use clap::builder::styling::{AnsiColor, Style};
 use clap::{Parser, Subcommand};
+use extra::{
+    GiftCommand, HistoryCommand, RechargeCommand, RewardzCommand, SaapatiCommand, SimCommand,
+    TransferCommand, UsageCommand,
+};
 use ncell_cli::{
-    api::{CATEGORY_TTL_SECS, Client, DEFAULT_PLAN_CATEGORY, GAME_TOKEN_COST},
+    api::{CATEGORY_TTL_SECS, Client, GAME_TOKEN_COST},
     auth::{AuthService, normalize_number},
     error::{Error, Result},
     session::{Account, FileStore, SessionStore},
@@ -84,6 +89,8 @@ enum Command {
     /// Browse, search and subscribe to plans
     #[command(args_conflicts_with_subcommands = true)]
     Plans {
+        /// Plan ID to inspect full details and description
+        id: Option<u64>,
         #[command(flatten)]
         options: PlanOptions,
         #[command(subcommand)]
@@ -91,6 +98,51 @@ enum Command {
     },
     /// Rotate tokens
     Refresh,
+    /// SIM services, PAYG data, and SIM blocking
+    Sim {
+        #[command(subcommand)]
+        action: SimCommand,
+    },
+    /// Data, voice, SMS usage summary and CDR details
+    Usage {
+        /// Lookback window in days (1-30)
+        #[arg(long, default_value_t = 7)]
+        days: u64,
+        #[command(subcommand)]
+        action: Option<UsageCommand>,
+    },
+    /// Pack, recharge, transfer, and missed-call history
+    History {
+        #[command(subcommand)]
+        action: HistoryCommand,
+    },
+    /// Ncell Saapati credit and resource loans
+    Saapati {
+        #[command(subcommand)]
+        action: Option<SaapatiCommand>,
+    },
+    /// Balance transfer and Credit Me requests
+    Transfer {
+        #[command(subcommand)]
+        action: TransferCommand,
+    },
+    /// Gift packs and gift vouchers
+    Gift {
+        #[command(subcommand)]
+        action: GiftCommand,
+    },
+    /// Card and online balance recharge
+    Recharge {
+        #[command(subcommand)]
+        action: RechargeCommand,
+    },
+    /// Ncell Rewardz points, offers, and redemptions
+    Rewardz {
+        #[command(subcommand)]
+        action: Option<RewardzCommand>,
+    },
+    /// Find Ncell Centers by city or address
+    Centers { query: Option<String> },
     /// Open documentation
     Docs,
     /// Check for updates and install the latest release
@@ -116,18 +168,19 @@ enum AccountCommand {
 #[derive(clap::Args, Clone)]
 struct PlanOptions {
     /// Plan category ID
-    #[arg(long, default_value_t = DEFAULT_PLAN_CATEGORY)]
-    category: u64,
+    #[arg(long)]
+    category: Option<u64>,
     /// Sort by a column
     #[arg(long, value_delimiter = ',', value_parser = parse_sort, default_value = "price", value_name = "FIELD[:asc|desc],...")]
     sort: Vec<(Sort, bool)>,
+    /// Bypass the 5-minute local plan cache
+    #[arg(long)]
+    refresh: bool,
 }
 
 #[derive(Subcommand, Clone)]
 enum PlanCommand {
-    /// List plans categories
-    Categories,
-    /// Search plans within a category
+    /// Search plans across all categories (or one with --category)
     Search {
         keyword: String,
         #[command(flatten)]
@@ -137,8 +190,8 @@ enum PlanCommand {
     Subscribe {
         id: String,
         /// Plan category ID
-        #[arg(long, default_value_t = DEFAULT_PLAN_CATEGORY)]
-        category: u64,
+        #[arg(long)]
+        category: Option<u64>,
         /// Skip the confirmation prompt (required for scripts and pipes)
         #[arg(long)]
         yes: bool,
@@ -162,6 +215,8 @@ enum GameCommand {
     Scratch(GamePlayOptions),
     /// Play math game
     Math(GamePlayOptions),
+    /// Play Ncell Runner game
+    Runner(GamePlayOptions),
     /// Show weekly ranks, performance and prizes
     Ranks,
     /// List game tasks, rewards and current progress
@@ -235,11 +290,18 @@ fn validate_args(args: &Args) -> std::result::Result<(), String> {
     {
         return Err("Use all alone, without task IDs".into());
     }
+    if let Some(command) = &args.command {
+        extra::validate_command(command)?;
+    }
     Ok(())
 }
 fn insufficient_tokens(error: &Error) -> bool {
-    matches!(error, Error::CheckIn { status: 200, message, .. }
-        if ["Insufficient tokens", "Not enough points"].iter().any(|known| message.trim().eq_ignore_ascii_case(known)))
+    matches!(error, Error::CheckIn { status: 200, message, .. } if {
+        let lower = message.trim().to_ascii_lowercase();
+        lower == "insufficient tokens"
+            || lower == "not enough points"
+            || (lower.starts_with("need ") && lower.contains("play tokens"))
+    })
 }
 fn claimable_ids(response: &Value) -> Result<Vec<u64>> {
     response["challenges"]
@@ -384,21 +446,41 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
     };
     match command {
         Command::Script { action } => return script::run(action, args.json, runtime),
+        Command::Sim { action } => return extra::handle_sim(runtime, action, args.json),
+        Command::Usage { days, action } => {
+            return extra::handle_usage(runtime, days, action, args.json);
+        }
+        Command::History { action } => return extra::handle_history(runtime, action, args.json),
+        Command::Saapati { action } => return extra::handle_saapati(runtime, action, args.json),
+        Command::Transfer { action } => {
+            return extra::handle_transfer(runtime, action, args.json);
+        }
+        Command::Gift { action } => return extra::handle_gift(runtime, action, args.json),
+        Command::Recharge { action } => {
+            return extra::handle_recharge(runtime, action, args.json);
+        }
+        Command::Rewardz { action } => return extra::handle_rewardz(runtime, action, args.json),
+        Command::Centers { query } => return extra::handle_centers(runtime, query, args.json),
         Command::Game { action } => {
             let game = runtime.game()?;
             let scratch = matches!(action, GameCommand::Scratch(_));
             let math = matches!(action, GameCommand::Math(_));
+            let runner = matches!(action, GameCommand::Runner(_));
             let id = match action {
                 GameCommand::Spin(GamePlayOptions { count, delay })
                 | GameCommand::Scratch(GamePlayOptions { count, delay })
-                | GameCommand::Math(GamePlayOptions { count, delay }) => {
+                | GameCommand::Math(GamePlayOptions { count, delay })
+                | GameCommand::Runner(GamePlayOptions { count, delay }) => {
                     let all = matches!(count, Count::All);
                     let count = match count {
                         Count::All => 0,
                         Count::N(n) => n,
                     };
-                    // All three supported games currently charge the same entry fee.
-                    let cost = GAME_TOKEN_COST;
+                    let cost = if runner {
+                        game.runner_cost()
+                    } else {
+                        GAME_TOKEN_COST
+                    };
                     let mut balance = game.tokens;
                     for index in 0u64.. {
                         if !all && index >= count {
@@ -426,8 +508,8 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
                         }
                         let repeated = all || count > 1;
                         // Spin and scratch print one claim-style line per game,
-                        // so only the math table keeps progress and column headers.
-                        if math && repeated {
+                        // while math and runner stream multi-step progress tables.
+                        if (math || runner) && repeated {
                             if args.json {
                                 script::emit_json(json!({"event":"game_start", "game":index + 1,
                                     "total":total}));
@@ -440,6 +522,58 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
                                 anstream::println!("{progress}{label}{progress:#}\n");
                                 flush_stdout()?;
                             }
+                        }
+                        if runner {
+                            if !args.json {
+                                println!(
+                                    "{:>5}  {:>6}  {:>5}  {:>5}  {:>5}  {:>5}",
+                                    "Zone", "Ticks", "Jumps", "Coins", "Bonus", "Lives"
+                                );
+                                println!("{}", "-".repeat(41));
+                            }
+                            let result = game.runner(
+                                |item| {
+                                    let zone = format!("{}/{}", item["zone"], item["total_zones"]);
+                                    let message = format!(
+                                        "{:>5}  {:>6}  {:>5}  {:>5}  {:>5}  {:>5}",
+                                        zone,
+                                        formatted_number(&item["ticks"]),
+                                        formatted_number(&item["jumps"]),
+                                        formatted_number(&item["coins"]),
+                                        formatted_number(&item["bonus"]),
+                                        formatted_number(&item["lives"])
+                                    );
+                                    output(args.json, item.clone(), message);
+                                    let _ = io::stdout().flush();
+                                },
+                                |zone, total_zones, segment_delay| {
+                                    wait_for_runner_zone(
+                                        zone,
+                                        total_zones,
+                                        segment_delay,
+                                        !args.json,
+                                    )
+                                },
+                            );
+                            let response = match result {
+                                Err(error) if all && insufficient_tokens(&error) => {
+                                    output(
+                                        args.json,
+                                        json!({"stop":"insufficient_tokens","games":index}),
+                                        "No tokens left for another game.",
+                                    );
+                                    return Ok(());
+                                }
+                                result => result?,
+                            };
+                            balance = response["stats"]["game_tokens"]
+                                .as_u64()
+                                .or_else(|| balance.map(|tokens| tokens.saturating_sub(cost)));
+                            game.tokens = balance;
+                            let message = runner_summary(&response);
+                            output(args.json, response, message);
+                            flush_stdout()?;
+                            continue;
                         }
                         if math {
                             if !args.json {
@@ -480,6 +614,9 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
                                         &mut io::stderr().lock(),
                                     )
                                 },
+                                |level, question_delay| {
+                                    wait_for_math_question(level, question_delay, !args.json)
+                                },
                             );
                             let response = match result {
                                 Err(error) if all && insufficient_tokens(&error) => {
@@ -492,8 +629,9 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
                                 }
                                 result => result?,
                             };
-                            // bg_reward is not a token refund; only deduct the entry fee.
-                            balance = balance.map(|tokens| tokens.saturating_sub(cost));
+                            balance = response["stats"]["game_tokens"]
+                                .as_u64()
+                                .or_else(|| balance.map(|tokens| tokens.saturating_sub(cost)));
                             game.tokens = balance;
                             let (won, message) = math_summary(&response);
                             output(args.json, response, message);
@@ -516,19 +654,33 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
                             result => result?,
                         };
                         let label = if scratch { "Scratch" } else { "Spin" };
-                        let tokens = if scratch {
+                        let legacy_tokens = if scratch {
                             "points_remaining"
                         } else {
                             "new_token_balance"
                         };
-                        balance = response[tokens].as_u64();
+                        let tokens_val = if !response["stats"]["game_tokens"].is_null() {
+                            &response["stats"]["game_tokens"]
+                        } else {
+                            &response[legacy_tokens]
+                        };
+                        let weekly_val = if !response["stats"]["weekly_points"].is_null() {
+                            &response["stats"]["weekly_points"]
+                        } else {
+                            &response["new_week_points"]
+                        };
+                        let reward_val = match &response["value"] {
+                            Value::String(s) => clean(s).into_owned(),
+                            other => other.to_string(),
+                        };
+                        balance = tokens_val.as_u64();
                         game.tokens = balance;
                         let message = format!(
                             "{label} {} completed. Reward awarded: {}. Game tokens: {}. Weekly points: {}.",
                             index + 1,
-                            text(&response["value"]),
-                            response[tokens],
-                            response["new_week_points"]
+                            reward_val,
+                            tokens_val,
+                            weekly_val
                         );
                         output(args.json, response, message);
                         flush_stdout()?;
@@ -580,11 +732,16 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
                     }
                 }
             };
-            let response = game.claim(&id, |item| {
-                if !args.json {
-                    print_task(item);
-                }
-            })?;
+            let response = game.claim(
+                &id,
+                |item| {
+                    if !args.json {
+                        print_task(item);
+                        let _ = io::stdout().flush();
+                    }
+                },
+                |task_id, delay| wait_for_task(task_id, delay, !args.json),
+            )?;
             if id.is_empty() {
                 let message = if ncell_cli::api::already_checked_in(&response) {
                     "Already checked in today.".to_owned()
@@ -644,19 +801,59 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
             // Look up the plan first so the prompt can show its real name and price.
             // The interactive shell already holds the plan the user picked and
             // passes it along; anything missing or mismatched falls back to a lookup.
-            let plan = authenticated(runtime.client()?, |client, account, _| {
-                let catalog =
-                    client.search_plans(&account.msisdn, &account.access_token, category, "")?;
+            let show_progress = category.is_none() && !args.json && io::stderr().is_terminal();
+            let progress_shown = std::sync::atomic::AtomicBool::new(false);
+            let progress_lock = std::sync::Mutex::new(());
+            let lookup = authenticated(runtime.client()?, |client, account, _| {
+                let catalog = if let Some(cat_id) = category {
+                    client.search_plans(&account.msisdn, &account.access_token, cat_id, "")?
+                } else {
+                    match load_cached_plans(&account.msisdn, PLAN_SEARCH_CACHE_TTL_SECS) {
+                        Some(cached) => cached,
+                        None => {
+                            if show_progress {
+                                progress_shown.store(true, std::sync::atomic::Ordering::Relaxed);
+                                let mut stderr = io::stderr().lock();
+                                let _ = write!(stderr, "\rLoading plans...\x1b[K");
+                                let _ = stderr.flush();
+                            }
+                            let fetched = client.category_plans_all(
+                                &account.msisdn,
+                                &account.access_token,
+                                |done, total, _| {
+                                    if !show_progress {
+                                        return;
+                                    }
+                                    if let Ok(_guard) = progress_lock.lock() {
+                                        let mut stderr = io::stderr().lock();
+                                        let _ = write!(
+                                            stderr,
+                                            "\rLoading plans... {done}/{total}\x1b[K"
+                                        );
+                                        let _ = stderr.flush();
+                                    }
+                                },
+                            )?;
+                            save_cached_plans(&account.msisdn, &fetched);
+                            fetched
+                        }
+                    }
+                };
                 catalog["availablePackages"]
                     .as_array()
                     .ok_or(Error::InvalidResponse)?
                     .iter()
+                    .chain(catalog["bestOffers"].as_array().into_iter().flatten())
                     .find(|p| plan_id_matches(&p["id"], &id))
                     .cloned()
-                    .ok_or(Error::InvalidInput(
-                        "Plan not found in this category. Run plans --category <ID>",
-                    ))
-            })?;
+                    .ok_or(Error::InvalidInput("Plan ID not found"))
+            });
+            if progress_shown.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut stderr = io::stderr().lock();
+                let _ = write!(stderr, "\r\x1b[K");
+                let _ = stderr.flush();
+            }
+            let plan = lookup?;
             let name = text(&plan["displayInfo"]["displayName"]).trim().to_owned();
             let price = plan_price(&plan);
             if dry_run {
@@ -792,23 +989,98 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
                 "Active account removed. Run ncell account list to see remaining accounts.",
             );
         }
+        Command::Plans {
+            id: Some(id),
+            options: PlanOptions {
+                category, refresh, ..
+            },
+            action: None,
+        } => {
+            let id = id.to_string();
+            let show_progress = category.is_none() && !args.json && io::stderr().is_terminal();
+            let progress_shown = std::sync::atomic::AtomicBool::new(false);
+            let progress_lock = std::sync::Mutex::new(());
+            let lookup = authenticated(runtime.client()?, |client, account, _| {
+                let catalog = if let Some(cat_id) = category {
+                    client.search_plans(&account.msisdn, &account.access_token, cat_id, "")?
+                } else {
+                    match (!refresh)
+                        .then(|| load_cached_plans(&account.msisdn, PLAN_SEARCH_CACHE_TTL_SECS))
+                        .flatten()
+                    {
+                        Some(cached) => cached,
+                        None => {
+                            if show_progress {
+                                progress_shown.store(true, std::sync::atomic::Ordering::Relaxed);
+                                let mut stderr = io::stderr().lock();
+                                let _ = write!(stderr, "\rLoading plans...\x1b[K");
+                                let _ = stderr.flush();
+                            }
+                            let fetched = client.category_plans_all(
+                                &account.msisdn,
+                                &account.access_token,
+                                |done, total, _| {
+                                    if !show_progress {
+                                        return;
+                                    }
+                                    if let Ok(_guard) = progress_lock.lock() {
+                                        let mut stderr = io::stderr().lock();
+                                        let _ = write!(
+                                            stderr,
+                                            "\rLoading plans... {done}/{total}\x1b[K"
+                                        );
+                                        let _ = stderr.flush();
+                                    }
+                                },
+                            )?;
+                            save_cached_plans(&account.msisdn, &fetched);
+                            fetched
+                        }
+                    }
+                };
+                catalog["availablePackages"]
+                    .as_array()
+                    .ok_or(Error::InvalidResponse)?
+                    .iter()
+                    .chain(catalog["bestOffers"].as_array().into_iter().flatten())
+                    .find(|plan| plan_id_matches(&plan["id"], &id))
+                    .cloned()
+                    .ok_or(Error::InvalidInput("Plan ID not found"))
+            });
+            if progress_shown.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut stderr = io::stderr().lock();
+                let _ = write!(stderr, "\r\x1b[K");
+                let _ = stderr.flush();
+            }
+            let plan = lookup?;
+            if args.json {
+                script::emit_json(plan);
+            } else {
+                print_plan_details(&plan);
+            }
+        }
         command @ (Command::Balance | Command::Profile | Command::Plans { .. }) => {
             let profile = matches!(command, Command::Profile);
             let plans = matches!(command, Command::Plans { .. });
-            let list_categories = matches!(
-                command,
-                Command::Plans {
-                    action: Some(PlanCommand::Categories),
-                    ..
-                }
-            );
-            let (options, keyword) = match &command {
+            let (plan_category, plan_sort, keyword, global_plans, plan_refresh) = match &command {
                 Command::Plans {
                     action: Some(PlanCommand::Search { keyword, options }),
                     ..
-                } => (Some(options), keyword.as_str()),
-                Command::Plans { options, .. } => (Some(options), ""),
-                _ => (None, ""),
+                } => (
+                    options.category,
+                    Some(options.sort.as_slice()),
+                    keyword.as_str(),
+                    options.category.is_none(),
+                    options.refresh,
+                ),
+                Command::Plans { options, .. } => (
+                    options.category,
+                    Some(options.sort.as_slice()),
+                    "",
+                    options.category.is_none(),
+                    options.refresh,
+                ),
+                _ => (None, None, "", false, false),
             };
             if matches!(
                 &command,
@@ -820,14 +1092,59 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
             {
                 return Err(Error::InvalidInput("Search text cannot be empty"));
             }
-            let (mut data, number) = authenticated(runtime.client()?, |client, account, _| {
-                let data = if list_categories {
-                    client.categories(&account.msisdn, &account.access_token)?
+            let show_progress = global_plans && !args.json && io::stderr().is_terminal();
+            let progress_verb = if keyword.is_empty() {
+                "Loading plans"
+            } else {
+                "Searching plans"
+            };
+            let progress_shown = std::sync::atomic::AtomicBool::new(false);
+            let progress_lock = std::sync::Mutex::new(());
+            let fetch_result = authenticated(runtime.client()?, |client, account, _| {
+                let data = if plans && global_plans {
+                    let catalog = match (!plan_refresh)
+                        .then(|| load_cached_plans(&account.msisdn, PLAN_SEARCH_CACHE_TTL_SECS))
+                        .flatten()
+                    {
+                        Some(cached) => cached,
+                        None => {
+                            if show_progress {
+                                progress_shown.store(true, std::sync::atomic::Ordering::Relaxed);
+                                let mut stderr = io::stderr().lock();
+                                let _ = write!(stderr, "\r{progress_verb}...\x1b[K");
+                                let _ = stderr.flush();
+                            }
+                            let fetched = client.category_plans_all(
+                                &account.msisdn,
+                                &account.access_token,
+                                |done, total, _| {
+                                    if !show_progress {
+                                        return;
+                                    }
+                                    if let Ok(_guard) = progress_lock.lock() {
+                                        let mut stderr = io::stderr().lock();
+                                        let _ = write!(
+                                            stderr,
+                                            "\r{progress_verb}... {done}/{total}\x1b[K"
+                                        );
+                                        let _ = stderr.flush();
+                                    }
+                                },
+                            )?;
+                            save_cached_plans(&account.msisdn, &fetched);
+                            fetched
+                        }
+                    };
+                    if keyword.is_empty() {
+                        catalog
+                    } else {
+                        filter_plans_by_keyword(catalog, keyword)
+                    }
                 } else if plans {
                     client.search_plans(
                         &account.msisdn,
                         &account.access_token,
-                        options.ok_or(Error::InvalidResponse)?.category,
+                        plan_category.ok_or(Error::InvalidResponse)?,
                         keyword,
                     )?
                 } else if profile {
@@ -836,52 +1153,58 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
                     client.balance(&account.msisdn, &account.access_token)?
                 };
                 Ok((data, account.msisdn.clone()))
-            })?;
-            if let Some(options) = options.filter(|_| !list_categories) {
-                let packages = data["availablePackages"]
-                    .as_array_mut()
-                    .ok_or(Error::InvalidResponse)?;
-                packages.sort_by(|a, b| {
-                    options
-                        .sort
-                        .iter()
+            });
+            if progress_shown.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut stderr = io::stderr().lock();
+                let _ = write!(stderr, "\r\x1b[K");
+                let _ = stderr.flush();
+            }
+            let (mut data, number) = fetch_result?;
+            if let Some(sort) = plan_sort {
+                let cmp = |a: &Value, b: &Value| {
+                    sort.iter()
                         .map(|&(field, descending)| {
                             let order = sort_key(a, field).total_cmp(&sort_key(b, field));
                             if descending { order.reverse() } else { order }
                         })
                         .find(|order| !order.is_eq())
                         .unwrap_or(std::cmp::Ordering::Equal)
-                });
+                };
+                data["availablePackages"]
+                    .as_array_mut()
+                    .ok_or(Error::InvalidResponse)?
+                    .sort_by(cmp);
+                if let Some(best) = data["bestOffers"].as_array_mut() {
+                    best.sort_by(cmp);
+                }
             }
             if args.json {
                 script::emit_json(data);
-            } else if list_categories {
-                println!("{:<6}  {:<22}  Type", "ID", "Category");
-                println!("{}", "-".repeat(58));
-                for category in data["tags"].as_array().ok_or(Error::InvalidResponse)? {
-                    let categories = category["categories"]
-                        .as_array()
-                        .ok_or(Error::InvalidResponse)?
-                        .iter()
-                        .map(|c| text(&c["displayName"]))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    println!(
-                        "{:<6}  {:<22}  {categories}",
-                        category["id"].to_string(),
-                        text(&category["name"]).trim()
-                    );
-                }
             } else if plans {
                 let plans = data["availablePackages"]
                     .as_array()
                     .ok_or(Error::InvalidResponse)?;
                 if plans.is_empty() {
-                    println!("No plans available for this category and account.");
+                    if global_plans && !keyword.is_empty() {
+                        println!("No plans matched your search across all categories.");
+                    } else if global_plans {
+                        println!("No plans available for this account.");
+                    } else {
+                        println!("No plans available for this category and account.");
+                    }
                     return Ok(());
                 }
+                let best_offers = if global_plans && keyword.is_empty() {
+                    data["bestOffers"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[])
+                } else {
+                    &[]
+                };
                 let width = plans
                     .iter()
+                    .chain(best_offers.iter())
                     .map(|p| {
                         text(&p["displayInfo"]["displayName"])
                             .trim()
@@ -891,41 +1214,177 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
                     .max()
                     .unwrap_or(4)
                     .max(4);
-                println!(
-                    "{:<6}  {:<width$}  {:>12}  {:>10}",
-                    "ID", "Plan", "Price", "Validity"
-                );
-                println!("{}", "-".repeat(width + 38));
-                for plan in plans {
-                    let price = plan_price(plan);
+                let validities: Vec<String> = plans.iter().map(plan_validity).collect();
+                let best_validities: Vec<String> = best_offers.iter().map(plan_validity).collect();
+                let val_width = validities
+                    .iter()
+                    .chain(best_validities.iter())
+                    .map(|s| s.chars().count())
+                    .max()
+                    .unwrap_or(8)
+                    .max(8);
+                if global_plans {
+                    let section = AnsiColor::Cyan.on_default().bold();
+                    if !best_offers.is_empty() {
+                        let dim = Style::new().dimmed();
+                        anstream::println!("{section}Best Offers{section:#}");
+                        anstream::println!(
+                            "{dim}{:<6}  {:<width$}  {:>12}  {:>val_width$}{dim:#}",
+                            "ID",
+                            "Plan",
+                            "Price",
+                            "Validity"
+                        );
+                        anstream::println!("{dim}{}{dim:#}", "─".repeat(width + val_width + 24));
+                        for (plan, validity) in best_offers.iter().zip(best_validities) {
+                            println!(
+                                "{:<6}  {:<width$}  {:>12}  {:>val_width$}",
+                                text(&plan["id"]),
+                                text(&plan["displayInfo"]["displayName"]).trim(),
+                                plan_price(plan),
+                                validity
+                            );
+                        }
+                        println!();
+                    }
+                    let mut group_order: Vec<String> = Vec::new();
+                    let mut groups: std::collections::HashMap<String, Vec<(&Value, String)>> =
+                        std::collections::HashMap::new();
+                    for (plan, validity) in plans.iter().zip(validities) {
+                        let name = text(&plan["categoryName"]);
+                        let id = plan["categoryId"].to_string();
+                        let label = if name.trim().is_empty() {
+                            id
+                        } else {
+                            format!("{} ({id})", name.trim())
+                        };
+                        if !groups.contains_key(&label) {
+                            group_order.push(label.clone());
+                        }
+                        groups.entry(label).or_default().push((plan, validity));
+                    }
+                    group_order.sort();
+                    let search_tokens = keyword_tokens(keyword);
+                    let highlight = AnsiColor::Yellow.on_default().bold();
+                    let dim = Style::new().dimmed();
+                    let table_width = width + val_width + 24;
+                    let snippet_max = table_width.saturating_sub(8).max(40);
+                    for (idx, label) in group_order.iter().enumerate() {
+                        if idx > 0 {
+                            println!();
+                        }
+                        anstream::println!("{section}{label}{section:#}");
+                        anstream::println!(
+                            "{dim}{:<6}  {:<width$}  {:>12}  {:>val_width$}{dim:#}",
+                            "ID",
+                            "Plan",
+                            "Price",
+                            "Validity"
+                        );
+                        anstream::println!("{dim}{}{dim:#}", "─".repeat(table_width));
+                        if let Some(items) = groups.get(label) {
+                            for (plan, validity) in items {
+                                let id_str = text(&plan["id"]);
+                                let name_raw = text(&plan["displayInfo"]["displayName"]);
+                                let name_str = name_raw.trim();
+                                let price_str = plan_price(plan);
+                                if search_tokens.is_empty() {
+                                    println!(
+                                        "{:<6}  {:<width$}  {:>12}  {:>val_width$}",
+                                        id_str, name_str, price_str, validity
+                                    );
+                                } else {
+                                    anstream::println!(
+                                        "{}  {}  {}  {}",
+                                        pad_highlighted(
+                                            &id_str,
+                                            6,
+                                            false,
+                                            &search_tokens,
+                                            highlight
+                                        ),
+                                        pad_highlighted(
+                                            name_str,
+                                            width,
+                                            false,
+                                            &search_tokens,
+                                            highlight
+                                        ),
+                                        pad_highlighted(
+                                            &price_str,
+                                            12,
+                                            true,
+                                            &search_tokens,
+                                            highlight
+                                        ),
+                                        pad_highlighted(
+                                            validity,
+                                            val_width,
+                                            true,
+                                            &search_tokens,
+                                            highlight
+                                        ),
+                                    );
+                                    if let Some(snippet) = matching_extra_snippet(
+                                        plan,
+                                        &id_str,
+                                        name_str,
+                                        &price_str,
+                                        validity,
+                                        &search_tokens,
+                                        snippet_max,
+                                    ) {
+                                        anstream::println!(
+                                            "        {}",
+                                            highlight_tokens_with_base(
+                                                &snippet,
+                                                &search_tokens,
+                                                dim,
+                                                highlight
+                                            )
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
                     println!(
-                        "{:<6}  {:<width$}  {:>12}  {:>10}",
-                        text(&plan["id"]),
-                        text(&plan["displayInfo"]["displayName"]).trim(),
-                        price,
-                        format!(
-                            "{} {}",
-                            text(&plan["techInfo"]["validity"]),
-                            text(&plan["techInfo"]["validityUom"])
-                        )
+                        "{:<6}  {:<width$}  {:>12}  {:>val_width$}",
+                        "ID", "Plan", "Price", "Validity"
                     );
-                }
-            } else if profile {
-                println!("Number: {number}");
-                for (label, value) in [
-                    ("Name", text(&data["accountName"])),
-                    ("SIM", text(&data["simType"])),
-                    ("Status", profile_status(&text(&data["status"])).into()),
-                    (
-                        "Plan",
-                        text(&data["subscriberDetail"]["ratePlanDisplayName"]),
-                    ),
-                    ("Payment", text(&data["paymentDetail"]["paidMode"])),
-                ] {
-                    if !value.is_empty() {
-                        println!("{label}: {value}");
+                    println!("{}", "-".repeat(width + val_width + 24));
+                    let search_tokens = keyword_tokens(keyword);
+                    let highlight = AnsiColor::Yellow.on_default().bold();
+                    for (plan, validity) in plans.iter().zip(validities) {
+                        let id_str = text(&plan["id"]);
+                        let name_raw = text(&plan["displayInfo"]["displayName"]);
+                        let name_str = name_raw.trim();
+                        let price_str = plan_price(plan);
+                        if search_tokens.is_empty() {
+                            println!(
+                                "{:<6}  {:<width$}  {:>12}  {:>val_width$}",
+                                id_str, name_str, price_str, validity
+                            );
+                        } else {
+                            anstream::println!(
+                                "{}  {}  {}  {}",
+                                pad_highlighted(&id_str, 6, false, &search_tokens, highlight),
+                                pad_highlighted(name_str, width, false, &search_tokens, highlight),
+                                pad_highlighted(&price_str, 12, true, &search_tokens, highlight),
+                                pad_highlighted(
+                                    &validity,
+                                    val_width,
+                                    true,
+                                    &search_tokens,
+                                    highlight
+                                ),
+                            );
+                        }
                     }
                 }
+            } else if profile {
+                extra::print_profile(&number, &data);
             } else {
                 print_balance(&data);
             }
@@ -990,21 +1449,49 @@ pub(crate) fn prompt_line(prompt: &str) -> Result<String> {
 
 /// Spending money needs an explicit yes: a flag for scripts, or a typed
 /// confirmation when a person is at the keyboard. Piped input can never confirm.
-fn confirm_subscribe(name: &str, price: &str, yes: bool) -> Result<()> {
+pub(super) fn confirm_action_with(
+    yes: bool,
+    is_tty: bool,
+    read_answer: impl FnOnce() -> Result<String>,
+    non_tty_err: &'static str,
+    cancel_err: &'static str,
+) -> Result<()> {
     if yes {
         return Ok(());
     }
-    if !io::stdin().is_terminal() {
-        return Err(Error::InvalidInput(
-            "Refusing to subscribe without --yes in non-interactive mode",
-        ));
+    if !is_tty {
+        return Err(Error::InvalidInput(non_tty_err));
     }
-    let answer = prompt_line(&format!("Subscribe to {name} for {price}? [y/N] "))?;
+    let answer = read_answer()?;
     if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
         Ok(())
     } else {
-        Err(Error::InvalidInput("Subscription cancelled"))
+        Err(Error::InvalidInput(cancel_err))
     }
+}
+
+pub(super) fn confirm_action(
+    prompt: &str,
+    yes: bool,
+    non_tty_err: &'static str,
+    cancel_err: &'static str,
+) -> Result<()> {
+    confirm_action_with(
+        yes,
+        io::stdin().is_terminal(),
+        || prompt_line(prompt),
+        non_tty_err,
+        cancel_err,
+    )
+}
+
+fn confirm_subscribe(name: &str, price: &str, yes: bool) -> Result<()> {
+    confirm_action(
+        &format!("Subscribe to {name} for {price}? [y/N] "),
+        yes,
+        "Refusing to subscribe without --yes in non-interactive mode",
+        "Subscription cancelled",
+    )
 }
 
 fn login(client: Client, number: &str, verify: bool, activate: bool, json: bool) -> Result<()> {
@@ -1399,7 +1886,29 @@ fn flush_stdout() -> Result<()> {
 }
 
 fn wait_between_games(delay: Duration, show_timer: bool) -> Result<()> {
-    let visible = show_timer && io::stderr().is_terminal();
+    wait_with_countdown(delay, show_timer, "Next game in", 10)
+}
+
+fn wait_for_task(id: u64, delay: Duration, show_timer: bool) -> Result<()> {
+    wait_with_countdown(delay, show_timer, &format!("Claiming task {id} in"), 5)
+}
+
+fn wait_for_runner_zone(zone: u32, total: u32, delay: Duration, show_timer: bool) -> Result<()> {
+    wait_with_countdown(
+        delay,
+        show_timer,
+        &format!("Runner zone {zone}/{total} in"),
+        5,
+    )
+}
+
+fn wait_for_math_question(level: u64, delay: Duration, show_timer: bool) -> Result<()> {
+    wait_with_countdown(delay, show_timer, &format!("Answering Q{level} in"), 5)
+}
+
+fn wait_with_countdown(delay: Duration, show_timer: bool, label: &str, width: usize) -> Result<()> {
+    let visible =
+        show_timer && (io::stderr().is_terminal() || std::env::var_os("NCELL_CAPTURED").is_some());
     if !visible {
         // No countdown to paint: sleep once instead of waking every 100ms.
         if !delay.is_zero() {
@@ -1407,24 +1916,52 @@ fn wait_between_games(delay: Duration, show_timer: bool) -> Result<()> {
         }
         return Ok(());
     }
+    wait_with_countdown_to(delay, label, width, &mut io::stderr().lock())
+}
+
+fn wait_with_countdown_to(
+    delay: Duration,
+    label: &str,
+    width: usize,
+    output: &mut impl Write,
+) -> Result<()> {
+    if delay.is_zero() {
+        return Ok(());
+    }
     let start = Instant::now();
-    let mut stderr = io::stderr().lock();
     loop {
         let remaining = delay.saturating_sub(start.elapsed());
         if remaining.is_zero() {
             break;
         }
-        write!(stderr, "\rNext game in {:>10.1}s", remaining.as_secs_f64())
-            .and_then(|_| stderr.flush())
+        write!(output, "\r{label} {:>width$.1}s", remaining.as_secs_f64())
+            .and_then(|_| output.flush())
             .map_err(|_| Error::InvalidInput("Could not display game countdown"))?;
         std::thread::sleep(remaining.min(Duration::from_millis(100)));
     }
-    if !delay.is_zero() {
-        write!(stderr, "\r{:58}\r", "")
-            .and_then(|_| stderr.flush())
-            .map_err(|_| Error::InvalidInput("Could not clear game countdown"))?;
-    }
+    let clear_width = 58.max(label.len() + width + 4);
+    write!(output, "\r{:clear_width$}\r", "")
+        .and_then(|_| output.flush())
+        .map_err(|_| Error::InvalidInput("Could not clear game countdown"))?;
     Ok(())
+}
+
+fn runner_summary(response: &Value) -> String {
+    let outcome = if response["cleared_finish"] == true {
+        "completed"
+    } else if response["crashed"] == true {
+        "crashed"
+    } else {
+        "finished"
+    };
+    format!(
+        "Runner {outcome} | XP {} | Coins {} | Bonus {} | Tokens {} | Weekly {}",
+        formatted_number(&response["xp_earned"]),
+        formatted_number(&response["total_coins"]),
+        formatted_number(&response["total_bonus"]),
+        formatted_number(&response["stats"]["game_tokens"]),
+        formatted_number(&response["stats"]["weekly_points"])
+    )
 }
 
 fn math_summary(response: &Value) -> (bool, String) {
@@ -1507,16 +2044,29 @@ fn sort_key(plan: &Value, sort: Sort) -> f64 {
     let (value, multiplier) = match sort {
         Sort::Id => (&plan["id"], 1.0),
         Sort::Price => (&plan["productOfferingPrice"]["price"], 1.0),
-        Sort::Validity => (
-            &plan["techInfo"]["validity"],
-            match text(&plan["techInfo"]["validityUom"]).as_ref() {
-                "MINUTE" => 1.0,
-                "HOUR" => 60.0,
-                "DAY" => 1440.0,
-                "WEEK" => 10080.0,
+        Sort::Validity => {
+            let raw_val = text(&plan["techInfo"]["validity"]);
+            let raw_uom = text(&plan["techInfo"]["validityUom"]);
+            let (num_str, unit_str) = if raw_uom.trim().is_empty() {
+                let mut parts = raw_val.split_whitespace();
+                (parts.next().unwrap_or(""), parts.next().unwrap_or(""))
+            } else {
+                (raw_val.trim(), raw_uom.trim())
+            };
+            let multiplier = match unit_str.to_ascii_uppercase().as_str() {
+                "MINUTE" | "MINUTES" | "MIN" => 1.0,
+                "HOUR" | "HOURS" => 60.0,
+                "DAY" | "DAYS" => 1440.0,
+                "WEEK" | "WEEKS" => 10080.0,
                 _ => f64::INFINITY,
-            },
-        ),
+            };
+            return num_str
+                .parse::<f64>()
+                .ok()
+                .map(|number| number * multiplier)
+                .filter(|number| number.is_finite())
+                .unwrap_or(f64::INFINITY);
+        }
     };
     value
         .as_f64()
@@ -1524,6 +2074,450 @@ fn sort_key(plan: &Value, sort: Sort) -> f64 {
         .filter(|v| v.is_finite())
         .unwrap_or(f64::INFINITY)
         * multiplier
+}
+
+fn plan_validity(plan: &Value) -> String {
+    let val = text(&plan["techInfo"]["validity"]);
+    let val = val.trim();
+    let uom = text(&plan["techInfo"]["validityUom"]);
+    let uom = uom.trim();
+    if val.eq_ignore_ascii_case("unlimited") || uom.is_empty() {
+        val.to_owned()
+    } else {
+        format!("{val} {uom}")
+    }
+}
+
+fn print_plan_details(plan: &Value) {
+    let heading = Style::new().bold();
+    let title = AnsiColor::Cyan.on_default().bold();
+    let offer_style = AnsiColor::Yellow.on_default().bold();
+
+    let name = text(&plan["displayInfo"]["displayName"]);
+    let name = if name.trim().is_empty() {
+        text(&plan["ncellName"])
+    } else {
+        name
+    };
+    anstream::println!("{title}{}{title:#}", name.trim());
+    let offer = text(&plan["displayInfo"]["offerName"]);
+    if !offer.trim().is_empty() {
+        anstream::println!("{offer_style}{}{offer_style:#}", offer.trim());
+    }
+    println!();
+    println!("  {:<14} {}", "ID:", text(&plan["id"]));
+    println!("  {:<14} {}", "Price:", plan_price(plan));
+    println!("  {:<14} {}", "Validity:", plan_validity(plan));
+    let cat_name = text(&plan["categoryName"]);
+    let cat_id = &plan["categoryId"];
+    if !cat_name.trim().is_empty() || !cat_id.is_null() {
+        if !cat_name.trim().is_empty() && !cat_id.is_null() {
+            println!("  {:<14} {} ({cat_id})", "Category:", cat_name.trim());
+        } else if !cat_name.trim().is_empty() {
+            println!("  {:<14} {}", "Category:", cat_name.trim());
+        } else {
+            println!("  {:<14} {cat_id}", "Category:");
+        }
+    }
+    let sub_code = text(&plan["techInfo"]["subscriptionCode"]);
+    if !sub_code.trim().is_empty() {
+        println!("  {:<14} {}", "Code:", sub_code.trim());
+    }
+    if plan["techInfo"]["isSubscribed"] == true {
+        println!("  {:<14} Active", "Status:");
+    }
+    if let Some(desc) = plan["displayInfo"]["description"].as_str()
+        && !desc.trim().is_empty()
+    {
+        anstream::println!("\n{heading}Description{heading:#}");
+        for line in desc.trim().lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                println!();
+            } else {
+                println!("  {}", clean(trimmed));
+            }
+        }
+    }
+}
+
+const PLAN_SEARCH_CACHE_TTL_SECS: u64 = 300;
+
+fn plan_cache_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .map(|p| p.join("ncell-cli/cache"));
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .map(|home| home.join("Library/Caches/ncell-cli"));
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".cache"))
+        })
+        .map(|p| p.join("ncell-cli"));
+    base.filter(|p| p.is_absolute())
+}
+
+fn plan_cache_path(dir: &std::path::Path, msisdn: &str) -> Option<std::path::PathBuf> {
+    let digits: String = msisdn.chars().filter(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    Some(dir.join(format!("plans-catalog-{digits}.json")))
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn load_cached_plans_from(path: &std::path::Path, ttl_secs: u64, now_secs: u64) -> Option<Value> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let cached: Value = serde_json::from_str(&raw).ok()?;
+    let saved_at = cached["saved_at"].as_u64()?;
+    if now_secs.saturating_sub(saved_at) >= ttl_secs {
+        return None;
+    }
+    if !cached["availablePackages"].is_array() {
+        return None;
+    }
+    Some(json!({
+        "bestOffers": cached.get("bestOffers").filter(|v| v.is_array()).cloned().unwrap_or_else(|| json!([])),
+        "availablePackages": cached["availablePackages"],
+    }))
+}
+
+fn save_cached_plans_to(path: &std::path::Path, data: &Value, now_secs: u64) {
+    let Some(packages) = data.get("availablePackages").filter(|v| v.is_array()) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let payload = json!({
+        "saved_at": now_secs,
+        "bestOffers": data.get("bestOffers").filter(|v| v.is_array()).cloned().unwrap_or_else(|| json!([])),
+        "availablePackages": packages,
+    });
+    if let Ok(serialized) = serde_json::to_vec(&payload) {
+        let _ = std::fs::write(path, serialized);
+    }
+}
+
+fn load_cached_plans(msisdn: &str, ttl_secs: u64) -> Option<Value> {
+    let dir = plan_cache_dir()?;
+    let path = plan_cache_path(&dir, msisdn)?;
+    load_cached_plans_from(&path, ttl_secs, unix_now_secs())
+}
+
+fn save_cached_plans(msisdn: &str, data: &Value) {
+    let Some(dir) = plan_cache_dir() else {
+        return;
+    };
+    let Some(path) = plan_cache_path(&dir, msisdn) else {
+        return;
+    };
+    save_cached_plans_to(&path, data, unix_now_secs());
+}
+
+fn keyword_tokens(keyword: &str) -> Vec<String> {
+    let normalized = keyword
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    if normalized.is_empty() {
+        Vec::new()
+    } else {
+        vec![normalized]
+    }
+}
+
+fn plan_matches_keyword(plan: &Value, tokens: &[String]) -> bool {
+    let price = plan_price(plan);
+    let raw_price = plan["productOfferingPrice"]["price"].as_str().unwrap_or("");
+    let validity = plan_validity(plan);
+    let haystack = [
+        plan["id"].as_str().unwrap_or(""),
+        plan["displayInfo"]["displayName"].as_str().unwrap_or(""),
+        plan["ncellName"].as_str().unwrap_or(""),
+        price.as_str(),
+        raw_price,
+        validity.as_str(),
+        plan["categoryName"].as_str().unwrap_or(""),
+        plan["displayInfo"]["offerName"].as_str().unwrap_or(""),
+        plan["displayInfo"]["description"].as_str().unwrap_or(""),
+        plan["displayInfo"]["shortDescription"]
+            .as_str()
+            .unwrap_or(""),
+    ]
+    .join(" ")
+    .to_lowercase();
+    tokens.iter().all(|token| haystack.contains(token.as_str()))
+}
+
+/// Highlight all case-insensitive occurrences of `tokens` in `input` using Unicode-safe char indices.
+fn highlight_tokens(input: &str, tokens: &[String], style: Style) -> String {
+    highlight_tokens_with_base(input, tokens, Style::new(), style)
+}
+
+fn highlight_tokens_with_base(
+    input: &str,
+    tokens: &[String],
+    base_style: Style,
+    match_style: Style,
+) -> String {
+    if tokens.is_empty() || input.is_empty() {
+        return format!("{base_style}{input}{base_style:#}");
+    }
+    let orig_chars: Vec<char> = input.chars().collect();
+    let lower_chars: Vec<char> = orig_chars
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
+    let mut marked = vec![false; orig_chars.len()];
+    for token in tokens {
+        let needle: Vec<char> = token.chars().collect();
+        if needle.is_empty() || needle.len() > lower_chars.len() {
+            continue;
+        }
+        for start in 0..=lower_chars.len() - needle.len() {
+            if lower_chars[start..start + needle.len()] == needle[..] {
+                for slot in &mut marked[start..start + needle.len()] {
+                    *slot = true;
+                }
+            }
+        }
+    }
+    if !marked.iter().any(|&m| m) {
+        return format!("{base_style}{input}{base_style:#}");
+    }
+    let mut out = String::with_capacity(input.len() + 32);
+    let mut i = 0;
+    while i < orig_chars.len() {
+        let is_match = marked[i];
+        let start = i;
+        while i < orig_chars.len() && marked[i] == is_match {
+            i += 1;
+        }
+        let segment: String = orig_chars[start..i].iter().collect();
+        if is_match {
+            out.push_str(&format!("{match_style}{segment}{match_style:#}"));
+        } else {
+            out.push_str(&format!("{base_style}{segment}{base_style:#}"));
+        }
+    }
+    out
+}
+
+fn pad_highlighted(
+    raw: &str,
+    width: usize,
+    right_align: bool,
+    tokens: &[String],
+    style: Style,
+) -> String {
+    let pad = width.saturating_sub(raw.chars().count());
+    let styled = highlight_tokens(raw, tokens, style);
+    if right_align {
+        format!("{}{styled}", " ".repeat(pad))
+    } else {
+        format!("{styled}{}", " ".repeat(pad))
+    }
+}
+
+fn excerpt_around_match(line: &str, tokens: &[&String], max_chars: usize) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= max_chars {
+        return line.to_owned();
+    }
+    let lower: Vec<char> = chars
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
+    let mut match_pos = 0usize;
+    let mut match_len = 0usize;
+    'outer: for token in tokens {
+        let needle: Vec<char> = token.chars().collect();
+        if needle.is_empty() || needle.len() > lower.len() {
+            continue;
+        }
+        for start in 0..=lower.len() - needle.len() {
+            if lower[start..start + needle.len()] == needle[..] {
+                match_pos = start;
+                match_len = needle.len();
+                break 'outer;
+            }
+        }
+    }
+    let budget = max_chars.saturating_sub(2);
+    let half = budget.saturating_sub(match_len) / 2;
+    let mut start = match_pos.saturating_sub(half);
+    let mut end = (start + budget).min(chars.len());
+    if end == chars.len() {
+        start = end.saturating_sub(budget);
+    }
+    // Nudge start/end to clean word boundaries when clipped
+    if start > 0
+        && let Some(offset) = chars[start..match_pos]
+            .iter()
+            .position(|c| c.is_whitespace())
+    {
+        start += offset + 1;
+    }
+    if end < chars.len()
+        && let Some(offset) = chars[match_pos + match_len..end]
+            .iter()
+            .rposition(|c| c.is_whitespace())
+    {
+        end = match_pos + match_len + offset;
+    }
+    let slice: String = chars[start..end].iter().collect();
+    let prefix = if start > 0 { "…" } else { "" };
+    let suffix = if end < chars.len() { "…" } else { "" };
+    format!("{prefix}{}{suffix}", slice.trim())
+}
+
+fn matching_extra_snippet(
+    plan: &Value,
+    id: &str,
+    name: &str,
+    price: &str,
+    validity: &str,
+    tokens: &[String],
+    max_chars: usize,
+) -> Option<String> {
+    let visible = format!("{id} {name} {price} {validity}").to_lowercase();
+    let missing: Vec<&String> = tokens
+        .iter()
+        .filter(|t| !visible.contains(t.as_str()))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(offer) = plan["displayInfo"]["offerName"].as_str() {
+        let trimmed = clean(offer)
+            .trim()
+            .trim_start_matches(['✅', '•', '-', '*', ' '])
+            .to_owned();
+        if !trimmed.is_empty() {
+            candidates.push(trimmed);
+        }
+    }
+    if let Some(desc) = plan["displayInfo"]["description"].as_str() {
+        for line in desc.lines() {
+            let trimmed = clean(line)
+                .trim()
+                .trim_start_matches(['✅', '•', '-', '*', ' '])
+                .to_owned();
+            if !trimmed.is_empty() {
+                candidates.push(trimmed);
+            }
+        }
+    }
+    let chosen = candidates
+        .iter()
+        .find(|line| {
+            let lower = line.to_lowercase();
+            missing.iter().all(|t| lower.contains(t.as_str()))
+        })
+        .or_else(|| {
+            candidates.iter().find(|line| {
+                let lower = line.to_lowercase();
+                missing.iter().any(|t| lower.contains(t.as_str()))
+            })
+        })?;
+    Some(excerpt_around_match(chosen, &missing, max_chars))
+}
+
+fn filter_plans_by_keyword(mut catalog: Value, keyword: &str) -> Value {
+    let tokens = keyword_tokens(keyword);
+    if tokens.is_empty() {
+        return catalog;
+    }
+    let filtered: Vec<Value> = catalog["availablePackages"]
+        .as_array_mut()
+        .map(std::mem::take)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|plan| plan_matches_keyword(plan, &tokens))
+        .collect();
+    json!({ "availablePackages": filtered })
+}
+
+#[cfg(test)]
+mod plan_search_cache_tests {
+    use super::*;
+
+    #[test]
+    fn cache_round_trips_within_ttl_and_expires_after() {
+        let dir = std::env::temp_dir().join(format!("ncell-cache-{}", uuid::Uuid::new_v4()));
+        let path = plan_cache_path(&dir, "9812345678").unwrap();
+        let data = json!({
+            "availablePackages": [
+                {"id": "856", "displayInfo": {"displayName": "Day - Unlimited Call"}, "categoryName": "Hourly - 1 Day"},
+                {"id": "984", "displayInfo": {"displayName": "1 Day: 100 All Net SMS"}, "categoryName": "All Packs"}
+            ]
+        });
+        save_cached_plans_to(&path, &data, 1_000);
+        let hit = load_cached_plans_from(&path, 300, 1_299).unwrap();
+        assert_eq!(hit["availablePackages"].as_array().unwrap().len(), 2);
+        assert!(load_cached_plans_from(&path, 300, 1_300).is_none());
+
+        let filtered = filter_plans_by_keyword(hit, "100 all net sms");
+        let items = filtered["availablePackages"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], "984");
+
+        let full = json!({
+            "availablePackages": [
+                {
+                    "id": "1255",
+                    "displayInfo": {
+                        "displayName": "Super Value 799_12M",
+                        "description": "✅ Cash Firta bonus valid for 7 days"
+                    },
+                    "productOfferingPrice": {"price": "6999.00"},
+                    "techInfo": {"validity": "365", "validityUom": "DAY"}
+                }
+            ]
+        });
+        assert_eq!(
+            filter_plans_by_keyword(full.clone(), "6999")["availablePackages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            filter_plans_by_keyword(full.clone(), "cash firta")["availablePackages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        // "1 day" must NOT match id="1255" + validity="365 DAY"
+        assert_eq!(
+            filter_plans_by_keyword(full, "1 day")["availablePackages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        let style = AnsiColor::Yellow.on_default().bold();
+        let highlighted = highlight_tokens("✅ Cash Firta!", &keyword_tokens("cash"), style);
+        assert!(highlighted.contains("Cash"));
+        assert!(highlighted.contains("✅"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 #[cfg(test)]

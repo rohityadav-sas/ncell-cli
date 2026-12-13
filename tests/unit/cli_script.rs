@@ -43,7 +43,7 @@ fn uses_system_editor_and_preserves_created_file_on_launch_failure() {
 
 #[test]
 fn parses_every_command_family_and_literal_quoted_arguments() {
-    let source = "# comment\n\nlogin 9812345678 --verify\naccount list\nstatus\nlogout\nbalance\nprofile\nplans\nplans categories\nplans search \"SMS pack\"\nplans subscribe 123\nsms send-free 9812345678 \"hello $HOME | literal\"\nrefresh\ngame status\ngame spin --count all\ngame claim-task all\n";
+    let source = "# comment\n\nlogin 9812345678 --verify\naccount list\nstatus\nlogout\nbalance\nprofile\nplans\nplans 1256\nplans search \"SMS pack\"\nplans subscribe 123\nsms send-free 9812345678 \"hello $HOME | literal\"\nrefresh\ngame status\ngame spin --count all\ngame claim-task all\n";
     let steps = parse(source).unwrap();
     assert_eq!(steps.len(), 15);
     assert!(
@@ -54,7 +54,7 @@ fn parses_every_command_family_and_literal_quoted_arguments() {
         "C:\\my files\\hi"
     );
     assert_eq!(words("sms send-free 9812345678 \"\"").unwrap()[3], "");
-    assert_eq!(parse(EXAMPLE).unwrap().len(), 14);
+    assert_eq!(parse(EXAMPLE).unwrap().len(), 8);
 }
 #[test]
 fn validates_every_line_before_execution() {

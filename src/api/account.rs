@@ -136,35 +136,31 @@ impl Client {
                 .is_some_and(|id| id.parse::<u64>().is_ok_and(|parsed| parsed == category))
     }
 
-    pub fn search_plans(
+    fn parse_category_id(value: &Value) -> Option<u64> {
+        value
+            .as_u64()
+            .or_else(|| value.as_str().and_then(|id| id.parse::<u64>().ok()))
+    }
+
+    fn catalog_for_categories(categories: &[Value]) -> Option<&'static str> {
+        [
+            ("GSM_DATA", "data"),
+            ("GSM_VOICE", "voice"),
+            ("GSM_SMS", "sms"),
+        ]
+        .into_iter()
+        .find(|(name, _)| categories.iter().any(|c| c["name"] == *name))
+        .map(|(_, catalog)| catalog)
+    }
+
+    fn search_plans_in_catalog(
         &self,
         msisdn: &str,
         token: &str,
         category: u64,
+        catalog: &str,
         keyword: &str,
     ) -> Result<Value> {
-        let catalog = if category == super::DEFAULT_PLAN_CATEGORY {
-            "data"
-        } else {
-            let tags = self.categories(msisdn, token)?;
-            let tags = tags["tags"].as_array().ok_or(Error::InvalidResponse)?;
-            let categories = tags
-                .iter()
-                .find(|t| Self::category_id_matches(&t["id"], category))
-                .and_then(|t| t["categories"].as_array())
-                .ok_or(Error::InvalidInput(
-                    "Unknown category. Use ncell plans categories",
-                ))?;
-            [
-                ("GSM_DATA", "data"),
-                ("GSM_VOICE", "voice"),
-                ("GSM_SMS", "sms"),
-            ]
-            .into_iter()
-            .find(|(name, _)| categories.iter().any(|c| c["name"] == *name))
-            .map(|(_, catalog)| catalog)
-            .ok_or(Error::InvalidInput("Unsupported category type"))?
-        };
         let mut body = json!({
             "msisdn": msisdn,
             "languageCode": "1",
@@ -184,6 +180,278 @@ impl Client {
             return Err(Error::InvalidResponse);
         }
         Ok(response)
+    }
+
+    pub fn search_plans(
+        &self,
+        msisdn: &str,
+        token: &str,
+        category: u64,
+        keyword: &str,
+    ) -> Result<Value> {
+        let catalog = if category == super::DEFAULT_PLAN_CATEGORY {
+            "data"
+        } else {
+            let tags = self.categories(msisdn, token)?;
+            let tags = tags["tags"].as_array().ok_or(Error::InvalidResponse)?;
+            let categories = tags
+                .iter()
+                .find(|t| Self::category_id_matches(&t["id"], category))
+                .and_then(|t| t["categories"].as_array())
+                .ok_or(Error::InvalidInput("Unknown category ID"))?;
+            Self::catalog_for_categories(categories)
+                .ok_or(Error::InvalidInput("Unsupported category type"))?
+        };
+        self.search_plans_in_catalog(msisdn, token, category, catalog, keyword)
+    }
+
+    pub fn query_categories(&self, msisdn: &str, token: &str) -> Result<Value> {
+        let response = self.post(
+            "/v1.0/query/category",
+            &json!({
+                "requestHeader": request_header(msisdn, "SHOP"),
+                "roaming": false,
+            }),
+            Some(token),
+        )?;
+        if !response["categoryList"].is_array() {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(response)
+    }
+
+    pub fn category_plans(
+        &self,
+        msisdn: &str,
+        token: &str,
+        category_id: u64,
+        keyword: &str,
+    ) -> Result<Value> {
+        let response = self.post(
+            "/v1.0/product/category-plans",
+            &json!({
+                "languageCode": "1",
+                "keyword": keyword,
+                "pageableDto": {"pageNumber": 0, "pageSize": 100},
+                "sortby": {"name": "price", "isDescending": false},
+                "categoryId": category_id,
+                "msisdn": msisdn,
+                "requestHeader": request_header(msisdn, "SHOP"),
+            }),
+            Some(token),
+        )?;
+        if !response["availablePackages"].is_array() {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(response)
+    }
+
+    pub fn best_offers(&self, msisdn: &str, token: &str) -> Result<Value> {
+        let response = self.post(
+            "/v1.0/campaignmgt/campaigns/query/v2",
+            &json!({
+                "queryCampingDto": {
+                    "campaignStatus": "",
+                    "campaignType": "NA",
+                    "channel": "sca",
+                    "msisdn": msisdn,
+                    "sortCriteria": "price",
+                    "isDescending": false,
+                },
+                "requestHeader": request_header(msisdn, "CAMPAIGN"),
+            }),
+            Some(token),
+        )?;
+        if !response["subscriberEligibleCampaigns"].is_array() {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(response)
+    }
+
+    fn normalize_best_offer(
+        campaign: &Value,
+        code_to_id: &std::collections::HashMap<String, String>,
+    ) -> Value {
+        let sub_code = campaign["actions"]["params"]
+            .as_array()
+            .and_then(|params| {
+                params
+                    .iter()
+                    .find(|p| p["name"] == "optin_store_r_id")
+                    .or_else(|| params.first())
+                    .and_then(|p| p["value"].as_str())
+            })
+            .or_else(|| campaign["subscriptionCode"].as_str())
+            .unwrap_or("");
+        let id = code_to_id
+            .get(sub_code)
+            .cloned()
+            .or_else(|| campaign["offerId"].as_str().map(str::to_owned))
+            .or_else(|| campaign["offerId"].as_u64().map(|n| n.to_string()))
+            .unwrap_or_default();
+        let price = campaign["price"]
+            .as_f64()
+            .map(|p| format!("{p:.2}"))
+            .or_else(|| campaign["price"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let validity = campaign["resourceValidity"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_else(|| {
+                let v = campaign["validity"].as_str().unwrap_or("");
+                let u = campaign["validityUom"].as_str().unwrap_or("");
+                format!("{v} {u}").trim().to_owned()
+            });
+        let name = campaign["offerName"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| campaign["campaignName"].as_str())
+            .unwrap_or("")
+            .trim();
+        let desc = campaign["description"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| campaign["subscriberOfferMessage"].as_str())
+            .unwrap_or("");
+
+        json!({
+            "id": id,
+            "ncellName": name,
+            "categoryName": "Best Offer",
+            "displayInfo": {
+                "displayName": name,
+                "description": desc,
+                "offerName": "Best Offer",
+            },
+            "productOfferingPrice": {
+                "price": price,
+                "priceUom": "NPR",
+            },
+            "techInfo": {
+                "subscriptionCode": sub_code,
+                "validity": validity,
+                "validityUom": "",
+            },
+        })
+    }
+
+    /// Fetch Best Offers (`/v1.0/campaignmgt/campaigns/query/v2`) plus every plan
+    /// across the main GSM categories (DATA & VOICE, VOICE, SMS) using
+    /// `/v1.0/query/category` and `/v1.0/product/category-plans`.
+    pub fn category_plans_all<F>(&self, msisdn: &str, token: &str, on_progress: F) -> Result<Value>
+    where
+        F: Fn(usize, usize, &str) + Sync,
+    {
+        let categories = self.query_categories(msisdn, token)?;
+        let list = categories["categoryList"]
+            .as_array()
+            .ok_or(Error::InvalidResponse)?;
+        let mut seen_cats = std::collections::HashSet::new();
+        let mut targets: Vec<(u64, u64, String)> = Vec::new();
+        for cat in list {
+            let name = cat["name"].as_str().unwrap_or("");
+            if !matches!(name, "GSM_DATA" | "GSM_VOICE" | "GSM_SMS") {
+                continue;
+            }
+            let Some(cat_id) = Self::parse_category_id(&cat["id"]) else {
+                continue;
+            };
+            if !seen_cats.insert(cat_id) {
+                continue;
+            }
+            let display_name = cat["displayName"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(name)
+                .trim()
+                .to_owned();
+            let tag_id = cat["tags"]
+                .as_array()
+                .and_then(|tags| {
+                    tags.iter()
+                        .find(|t| {
+                            t["name"]
+                                .as_str()
+                                .is_some_and(|n| n.trim().eq_ignore_ascii_case("All Packs"))
+                        })
+                        .or_else(|| tags.first())
+                        .and_then(|t| Self::parse_category_id(&t["id"]))
+                })
+                .unwrap_or(cat_id);
+            targets.push((cat_id, tag_id, display_name));
+        }
+
+        let total = targets.len() + 1;
+        on_progress(0, total, "");
+
+        let completed = std::sync::atomic::AtomicUsize::new(0);
+        type CategoryCatalog = (u64, String, Value);
+        let (raw_best_offers, fetched): (Vec<Value>, Result<Vec<CategoryCatalog>>) =
+            std::thread::scope(|scope| {
+                let on_progress = &on_progress;
+                let completed = &completed;
+                let best_handle = scope.spawn(move || {
+                    let res = self.best_offers(msisdn, token);
+                    let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    on_progress(done, total, "Best Offer");
+                    res.ok()
+                        .and_then(|v| v["subscriberEligibleCampaigns"].as_array().cloned())
+                        .unwrap_or_default()
+                });
+                let handles = targets
+                    .into_iter()
+                    .map(|(cat_id, tag_id, display_name)| {
+                        scope.spawn(move || {
+                            let response = self.category_plans(msisdn, token, cat_id, "");
+                            let done =
+                                completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            on_progress(done, total, &display_name);
+                            response.map(|data| (tag_id, display_name, data))
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let best = best_handle.join().unwrap_or_default();
+                let plans = handles
+                    .into_iter()
+                    .map(|handle| handle.join().map_err(|_| Error::Network)?)
+                    .collect();
+                (best, plans)
+            });
+
+        let mut seen_plans = std::collections::HashSet::new();
+        let mut code_to_id = std::collections::HashMap::new();
+        let mut merged = Vec::new();
+        for (tag_id, display_name, data) in fetched? {
+            for mut plan in data["availablePackages"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+            {
+                let key = plan["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| plan["id"].to_string());
+                if seen_plans.insert(key.clone()) {
+                    if let Some(code) = plan["techInfo"]["subscriptionCode"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        code_to_id.insert(code.to_owned(), key);
+                    }
+                    if let Some(obj) = plan.as_object_mut() {
+                        obj.insert("categoryId".into(), json!(tag_id));
+                        obj.insert("categoryName".into(), json!(display_name));
+                    }
+                    merged.push(plan);
+                }
+            }
+        }
+        let best_offers: Vec<Value> = raw_best_offers
+            .iter()
+            .map(|c| Self::normalize_best_offer(c, &code_to_id))
+            .collect();
+        Ok(json!({ "bestOffers": best_offers, "availablePackages": merged }))
     }
 
     pub fn balance(&self, msisdn: &str, token: &str) -> Result<Value> {
