@@ -404,3 +404,58 @@ fn dry_run_and_script_compatibility_never_trigger_network_or_fail_validation() {
     );
     assert_eq!(unwrapped_table.len(), 3);
 }
+
+#[test]
+fn cdr_record_extraction_and_formatting_cover_v2_and_v3_shapes() {
+    let v2 = json!({
+        "transactionDetailResponse": {
+            "productDetailList": [{
+                "date": "2026-12-13",
+                "time": "20:27:00",
+                "duration": {"value": "13s"},
+                "product": {"name": "Outgoing calls", "value": "9801112233", "type": "VOICESMS"},
+                "usage": {"uom": "Rs", "amount": "0.55"}
+            }]
+        }
+    });
+    let v2_records = extract_cdr_records(&v2);
+    assert_eq!(v2_records.len(), 1);
+    assert_eq!(
+        cdr_row(&v2_records[0]),
+        vec![
+            "2026-12-13 20:27:00",
+            "Outgoing calls",
+            "9801112233",
+            "13s",
+            "Rs 0.55",
+        ]
+    );
+
+    let v3 = json!({
+        "activityResponse": {
+            "recentActivities": {
+                "rows": [{
+                    "date": "Dec 12, 2026",
+                    "time": "03:50",
+                    "title": "Data",
+                    "category": "DATA",
+                    "directionLabel": "Internet",
+                    "volume": {"displayText": "0.35 GB"},
+                    "amount": {"displayText": "Rs 0.00"}
+                }]
+            }
+        }
+    });
+    let v3_records = extract_cdr_records(&v3);
+    assert_eq!(v3_records.len(), 1);
+    assert_eq!(
+        cdr_row(&v3_records[0]),
+        vec![
+            "Dec 12, 2026 03:50",
+            "Data",
+            "Internet",
+            "0.35 GB",
+            "Rs 0.00",
+        ]
+    );
+}

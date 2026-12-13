@@ -145,11 +145,16 @@ impl Client {
 
     pub fn cdr_details(&self, msisdn: &str, token: &str, query: &CdrQuery<'_>) -> Result<Value> {
         let (_, _, from, to) = nepal_date_bounds(query.days)?;
-        let mut header = request_header(msisdn, "TRANSACTION");
+        let mut header = request_header(msisdn, "CONSENT");
         if !query.device_id.is_empty() {
             header["deviceId"] = query.device_id.into();
         }
-        self.post_accepting(
+        let start = query
+            .page_offset
+            .saturating_sub(1)
+            .saturating_mul(query.range)
+            .saturating_add(1);
+        let v2_result = self.post_accepting(
             "/v2.0/accountmgt/transaction/history/detail",
             &json!({
                 "transactionDetailRequest": {
@@ -161,7 +166,10 @@ impl Client {
                     "transactionType": "USAGE",
                     "pagination": {
                         "range": query.range,
+                        "start": start,
                         "pageOffSet": query.page_offset,
+                        "totalRecords": 0,
+                        "originalTotalRecords": 0,
                     },
                     "timeZone": NEPAL_TZ,
                 },
@@ -169,7 +177,34 @@ impl Client {
             }),
             Some(token),
             false,
-        )
+        );
+        match v2_result {
+            Err(Error::Api { ref code, .. }) if code != "LGN2001" && code != "ACM2010" => {
+                let mut v3_header = request_header(msisdn, "CONSENT");
+                if !query.device_id.is_empty() {
+                    v3_header["deviceId"] = query.device_id.into();
+                }
+                self.post_accepting(
+                    "/v3.0/accountmgt/transaction/history/detail",
+                    &json!({
+                        "transactionDetailRequest": {
+                            "msisdn": msisdn,
+                            "deviceId": query.device_id,
+                            "subId": query.sub_id,
+                            "action": "TRAN",
+                            "dateRange": { "from": from, "to": to },
+                            "transactionType": "ACTIVITY",
+                            "activityCategory": "ALL",
+                            "timeZone": NEPAL_TZ,
+                        },
+                        "requestHeader": v3_header,
+                    }),
+                    Some(token),
+                    true,
+                )
+            }
+            other => other,
+        }
     }
 
     pub fn missed_calls(&self, msisdn: &str, token: &str) -> Result<Value> {

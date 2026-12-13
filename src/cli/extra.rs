@@ -88,7 +88,7 @@ pub(super) enum UsageCommand {
         /// Filter by service type
         #[arg(long, value_enum, default_value = "all")]
         category: CdrCategory,
-        /// 6-digit SMS OTP code
+        /// SMS OTP code
         #[arg(long)]
         otp: Option<String>,
         /// Page number (1-based)
@@ -1608,16 +1608,7 @@ pub(super) fn handle_usage(
                     },
                 )
             })?;
-            let records = details["transactionDetailResponse"]["transactionDetails"]
-                .as_array()
-                .or_else(|| details["transactionDetailResponse"]["detailList"].as_array())
-                .or_else(|| details["transactionDetailResponse"]["productTypeList"].as_array())
-                .or_else(|| details["transactionDetails"].as_array())
-                .or_else(|| details["detailList"].as_array())
-                .or_else(|| details["productTypeList"].as_array())
-                .cloned()
-                .unwrap_or_default();
-            let filtered: Vec<Value> = records
+            let filtered: Vec<Value> = extract_cdr_records(&details)
                 .into_iter()
                 .filter(|item| match category {
                     CdrCategory::All => true,
@@ -1631,9 +1622,12 @@ pub(super) fn handle_usage(
                                 "transactionType",
                                 "category",
                                 "type",
+                                "title",
                             ],
                         )
-                        .if_empty_then(|| first_non_empty(&item["product"], &["processId", "type"]))
+                        .if_empty_then(|| {
+                            first_non_empty(&item["product"], &["processId", "name", "type"])
+                        })
                         .to_ascii_uppercase();
                         match category {
                             CdrCategory::Data => kind.contains("DATA") || kind.contains("GPRS"),
@@ -1656,58 +1650,91 @@ pub(super) fn handle_usage(
                 println!("No usage detail records found.");
                 return Ok(());
             }
-            let rows: Vec<Vec<String>> = filtered
-                .iter()
-                .map(|item| {
-                    vec![
-                        first_non_empty(
-                            item,
-                            &["transactionDate", "dateTime", "startTime", "date", "time"],
-                        )
-                        .if_empty_then(|| "-".into()),
-                        first_non_empty(
-                            item,
-                            &[
-                                "serviceTypeName",
-                                "serviceType",
-                                "usageType",
-                                "category",
-                                "type",
-                            ],
-                        )
-                        .if_empty_then(|| first_non_empty(&item["product"], &["processId", "type"]))
-                        .if_empty_then(|| "-".into()),
-                        first_non_empty(
-                            item,
-                            &[
-                                "otherNumber",
-                                "calledNumber",
-                                "destination",
-                                "bNumber",
-                                "apn",
-                            ],
-                        )
-                        .if_empty_then(|| "-".into()),
-                        display_metric(&item["volume"])
-                            .if_empty_then(|| {
-                                first_non_empty(item, &["usage", "duration", "quantity"])
-                            })
-                            .if_empty_then(|| display_metric(&item["usage"]))
-                            .if_empty_then(|| first_non_empty(&item["usage"], &["uom", "value"]))
-                            .if_empty_then(|| "-".into()),
-                        display_metric(&item["amount"])
-                            .if_empty_then(|| first_non_empty(item, &["charge", "cost"]))
-                            .if_empty_then(|| {
-                                first_non_empty(&item["usage"], &["amount", "charge"])
-                            })
-                            .if_empty_then(|| "-".into()),
-                    ]
-                })
-                .collect();
+            let rows: Vec<Vec<String>> = filtered.iter().map(cdr_row).collect();
             print_table(&["Time", "Type", "Target", "Usage", "Charge"], &rows);
         }
     }
     Ok(())
+}
+
+fn extract_cdr_records(details: &Value) -> Vec<Value> {
+    details["transactionDetailResponse"]["productDetailList"]
+        .as_array()
+        .or_else(|| details["transactionDetailResponse"]["transactionDetails"].as_array())
+        .or_else(|| details["transactionDetailResponse"]["detailList"].as_array())
+        .or_else(|| details["transactionDetailResponse"]["productTypeList"].as_array())
+        .or_else(|| details["activityResponse"]["recentActivities"]["rows"].as_array())
+        .or_else(|| details["recentActivities"]["rows"].as_array())
+        .or_else(|| details["productDetailList"].as_array())
+        .or_else(|| details["transactionDetails"].as_array())
+        .or_else(|| details["detailList"].as_array())
+        .or_else(|| details["productTypeList"].as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn format_uom_amount(value: &Value) -> String {
+    let amount = first_non_empty(value, &["amount", "charge"]);
+    if amount.is_empty() {
+        return String::new();
+    }
+    let uom = first_non_empty(value, &["uom"]);
+    if uom.is_empty() {
+        amount
+    } else {
+        format!("{uom} {amount}")
+    }
+}
+
+fn cdr_row(item: &Value) -> Vec<String> {
+    let when = first_non_empty(item, &["transactionDate", "dateTime", "startTime"])
+        .if_empty_then(|| {
+            let date = first_non_empty(item, &["dateLabel", "date"]);
+            let time = first_non_empty(item, &["timeLabel", "time"]);
+            match (date.is_empty(), time.is_empty()) {
+                (false, false) => format!("{date} {time}"),
+                (false, true) => date,
+                (true, false) => time,
+                (true, true) => String::new(),
+            }
+        })
+        .if_empty_then(|| "-".into());
+    let kind = first_non_empty(
+        item,
+        &[
+            "serviceTypeName",
+            "serviceType",
+            "usageType",
+            "title",
+            "category",
+            "type",
+        ],
+    )
+    .if_empty_then(|| first_non_empty(&item["product"], &["name", "processId", "type"]))
+    .if_empty_then(|| "-".into());
+    let target = first_non_empty(
+        item,
+        &[
+            "otherNumber",
+            "calledNumber",
+            "destination",
+            "bNumber",
+            "apn",
+            "directionLabel",
+        ],
+    )
+    .if_empty_then(|| first_non_empty(&item["product"], &["value"]))
+    .if_empty_then(|| "-".into());
+    let usage = display_metric(&item["volume"])
+        .if_empty_then(|| display_metric(&item["duration"]))
+        .if_empty_then(|| first_non_empty(item, &["usage", "duration", "quantity"]))
+        .if_empty_then(|| display_metric(&item["usage"]))
+        .if_empty_then(|| "-".into());
+    let charge = display_metric(&item["amount"])
+        .if_empty_then(|| first_non_empty(item, &["charge", "cost"]))
+        .if_empty_then(|| format_uom_amount(&item["usage"]))
+        .if_empty_then(|| "-".into());
+    vec![when, kind, target, usage, charge]
 }
 
 pub(super) fn handle_history(

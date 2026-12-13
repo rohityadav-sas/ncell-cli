@@ -68,8 +68,17 @@ fn usage_summary_cdr_otp_with_empty_body_and_history_endpoints() {
         .match_body(Matcher::PartialJson(json!({
             "transactionDetailRequest": {
                 "subId": "SUB123",
-                "pagination": {"range": 50, "pageOffSet": 1},
+                "pagination": {
+                    "range": 50,
+                    "start": 1,
+                    "pageOffSet": 1,
+                    "totalRecords": 0,
+                    "originalTotalRecords": 0
+                },
                 "timeZone": "Asia/Kathmandu"
+            },
+            "requestHeader": {
+                "action": "CONSENT"
             }
         })))
         .with_status(200)
@@ -174,4 +183,124 @@ fn usage_summary_cdr_otp_with_empty_body_and_history_endpoints() {
     packs_mock.assert();
     recharge_hist_mock.assert();
     transfer_hist_mock.assert();
+}
+
+#[test]
+fn cdr_details_falls_back_to_v3_activity_when_v2_rejects() {
+    let mut server = Server::new();
+    let client = Client::with_base_url(&server.url()).unwrap();
+
+    let v2_reject = server
+        .mock("POST", "/v2.0/accountmgt/transaction/history/detail")
+        .with_status(400)
+        .with_body(
+            json!({
+                "responseHeader": {
+                    "responseCode": "ACM2002",
+                    "responseDesc": "Meaning unavailable for this response code"
+                }
+            })
+            .to_string(),
+        )
+        .create();
+
+    let v3_ok = server
+        .mock("POST", "/v3.0/accountmgt/transaction/history/detail")
+        .match_body(Matcher::PartialJson(json!({
+            "transactionDetailRequest": {
+                "msisdn": "9800000000",
+                "deviceId": "dev-1",
+                "subId": "SUB123",
+                "action": "TRAN",
+                "transactionType": "ACTIVITY",
+                "activityCategory": "ALL",
+                "timeZone": "Asia/Kathmandu"
+            },
+            "requestHeader": {
+                "action": "CONSENT",
+                "deviceId": "dev-1"
+            }
+        })))
+        .with_status(200)
+        .with_body(
+            json!({
+                "responseHeader": {"responseCode": null},
+                "activityResponse": {
+                    "recentActivities": {
+                        "rows": [
+                            {
+                                "date": "2026-12-13",
+                                "time": "20:27",
+                                "title": "Outgoing calls within Ncell network",
+                                "category": "VOICE",
+                                "direction": "DEBIT",
+                                "directionLabel": "9801112233",
+                                "amount": {"displayText": "Rs 0.55"}
+                            }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .create();
+
+    let response = client
+        .cdr_details(
+            "9800000000",
+            "tok",
+            &CdrQuery {
+                device_id: "dev-1",
+                sub_id: "SUB123",
+                days: 7,
+                page_offset: 1,
+                range: 50,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        response["activityResponse"]["recentActivities"]["rows"][0]["category"],
+        "VOICE"
+    );
+    v2_reject.assert();
+    v3_ok.assert();
+}
+
+#[test]
+fn cdr_details_does_not_mask_expired_token_or_otp_errors() {
+    for (status, code) in [(401, "LGN2001"), (400, "ACM2010")] {
+        let mut server = Server::new();
+        let client = Client::with_base_url(&server.url()).unwrap();
+        let v2_err = server
+            .mock("POST", "/v2.0/accountmgt/transaction/history/detail")
+            .with_status(status)
+            .with_body(json!({"responseHeader": {"responseCode": code}}).to_string())
+            .create();
+        let v3_unreached = server
+            .mock("POST", "/v3.0/accountmgt/transaction/history/detail")
+            .expect(0)
+            .create();
+
+        let err = client
+            .cdr_details(
+                "9800000000",
+                "tok",
+                &CdrQuery {
+                    device_id: "dev-1",
+                    sub_id: "SUB123",
+                    days: 7,
+                    page_offset: 1,
+                    range: 50,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ncell_cli::error::Error::Api {
+                code: ref actual, ..
+            } if actual == code
+        ));
+        v2_err.assert();
+        v3_unreached.assert();
+    }
 }
