@@ -889,23 +889,15 @@ fn run_captured(
     }
     drop(sender);
     draw_output(transcript, reserved)?;
-    let mut started_output = false;
     loop {
         match receiver.recv_timeout(Duration::from_millis(50)) {
             Ok(chunk) => {
-                if !started_output && !chunk.is_empty() {
-                    started_output = true;
-                    transcript.push_str("\n\n");
-                }
                 transcript.push_str(&chunk);
                 draw_output(transcript, reserved)?;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-    }
-    if !started_output {
-        transcript.push_str("\n");
     }
     child.wait().map(|status| status.success())
 }
@@ -1820,12 +1812,6 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
             }
             Event::Key(key) => {
                 transcript.scroll = 0;
-                if key.code == KeyCode::Esc
-                    || (matches!(key.code, KeyCode::Up | KeyCode::Down)
-                        && completion.suggestions.is_empty())
-                {
-                    reserved = 0;
-                }
                 if categories.error.is_some() && suggestion_shortcut(key) {
                     categories.invalidate();
                 }
@@ -1867,7 +1853,7 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
             value => value,
         };
         transcript.push_str(&format!(
-            "{}{}",
+            "{}{}\n\n",
             paint(TEAL, PROMPT),
             command_colors(&editor.input)
         ));
@@ -1897,7 +1883,7 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
                 let succeeded = match run_captured(&current_exe, &words, &mut transcript, reserved)
                 {
                     Err(error) => {
-                        transcript.push_str(&format!("\n\nError: {error}\n"));
+                        transcript.push_str(&format!("Error: {error}\n"));
                         false
                     }
                     Ok(succeeded) => succeeded,
@@ -1920,15 +1906,9 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
                     packs.invalidate();
                 }
             }
-            Err(ParseError::Display(output)) => {
-                transcript.push_str("\n\n");
-                transcript.push_str(&output);
-            }
+            Err(ParseError::Display(output)) => transcript.push_str(&output),
             // The Message case already continued above; treat a stray one as a notice.
-            Err(ParseError::Message(message)) => {
-                transcript.push_str("\n\n");
-                editor.message = Some(message);
-            }
+            Err(ParseError::Message(message)) => editor.message = Some(message),
         }
         transcript.push_str("\n");
         editor.submitted();
