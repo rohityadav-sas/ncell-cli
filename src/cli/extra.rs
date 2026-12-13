@@ -740,6 +740,23 @@ fn mask_pin(pin: &str) -> String {
     format!("{}{tail}", "*".repeat(digits.len() - 4))
 }
 
+fn deactivation_allowed(value: &Value) -> bool {
+    value == true
+        || value == 1
+        || value
+            .as_str()
+            .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+}
+
+fn is_payg_block_item(item: &Value) -> bool {
+    let code = first_non_empty(item, &["subscriptionCode", "productCode"]);
+    let name = first_non_empty(item, &["ncellName", "productName", "name"]);
+    code == "5014427"
+        || code.eq_ignore_ascii_case(ncell_cli::api::PAYG_BLOCK_CODE)
+        || name.eq_ignore_ascii_case("Mobile Data PAYG")
+        || name.eq_ignore_ascii_case("SadhaiON_PAYGBlock")
+}
+
 pub(super) fn handle_sim(runtime: &mut Runtime, action: SimCommand, json_out: bool) -> Result<()> {
     match action {
         SimCommand::Services => {
@@ -760,7 +777,7 @@ pub(super) fn handle_sim(runtime: &mut Runtime, action: SimCommand, json_out: bo
                     let code =
                         first_non_empty(item, &["subscriptionCode", "productCode", "serviceId"]);
                     let cat = first_non_empty(item, &["categoryName", "serviceType"]);
-                    let deact = if item["isDeactivationAllowed"] == true {
+                    let deact = if deactivation_allowed(&item["isDeactivationAllowed"]) {
                         "Yes"
                     } else {
                         "No"
@@ -817,13 +834,13 @@ pub(super) fn handle_sim(runtime: &mut Runtime, action: SimCommand, json_out: bo
                     let profile = client.profile(&account.msisdn, &account.access_token)?;
                     Ok((item, is_digital, profile))
                 })?;
-            if selected["isDeactivationAllowed"] == false {
+            if !deactivation_allowed(&selected["isDeactivationAllowed"]) {
                 return Err(Error::InvalidInput(
                     "Ncell does not allow deactivating this service",
                 ));
             }
             let code = first_non_empty(&selected, &["subscriptionCode", "productCode"]);
-            let name = first_non_empty(&selected, &["productName", "ncellName"]);
+            let name = first_non_empty(&selected, &["productName", "ncellName", "name"]);
             if code.is_empty() || name.is_empty() {
                 return Err(Error::InvalidResponse);
             }
@@ -897,23 +914,28 @@ pub(super) fn handle_sim(runtime: &mut Runtime, action: SimCommand, json_out: bo
         } => {
             let target = state.unwrap_or(PaygState::Status);
             if target == PaygState::Status {
-                let product = authenticated(runtime.client()?, |client, account, _| {
-                    client.product_by_code(
-                        &account.msisdn,
-                        &account.access_token,
-                        ncell_cli::api::PAYG_BLOCK_CODE,
-                    )
+                let services = authenticated(runtime.client()?, |client, account, device_id| {
+                    client.subscribed_services(&account.msisdn, &account.access_token, device_id)
                 })?;
-                let blocked = product["techInfo"]["isSubscribed"]
-                    .as_bool()
-                    .ok_or(Error::InvalidResponse)?;
+                let matched = services["productList"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|item| is_payg_block_item(item))
+                    .cloned();
+                let blocked = matched.is_some();
+                let sub_code = matched
+                    .as_ref()
+                    .map(|item| first_non_empty(item, &["subscriptionCode"]))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "5014427".into());
                 output(
                     json_out,
                     json!({
                         "payg_enabled": !blocked,
                         "payg_blocked": blocked,
                         "product_code": ncell_cli::api::PAYG_BLOCK_CODE,
-                        "subscription_code": product["techInfo"]["subscriptionCode"],
+                        "subscription_code": sub_code,
                     }),
                     if blocked {
                         "Pay-As-You-Go (PAYG) mobile data: Disabled (PAYGBLOCK active)"
@@ -1038,6 +1060,7 @@ fn find_subscribed_service(services: &Value, needle: &str) -> Result<(Value, boo
                 first_non_empty(item, &["productCode"]),
                 first_non_empty(item, &["productName"]),
                 first_non_empty(item, &["ncellName"]),
+                first_non_empty(item, &["name"]),
             ];
             let exact = fields.iter().any(|f| f.eq_ignore_ascii_case(needle));
             let contains = fields

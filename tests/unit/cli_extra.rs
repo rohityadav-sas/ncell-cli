@@ -221,6 +221,15 @@ fn service_sr_and_gateway_matchers_work_safely() {
     assert_eq!(item["subscriptionCode"], "202");
     assert!(is_dig);
     assert!(find_subscribed_service(&services, "missing").is_err());
+    assert!(deactivation_allowed(&json!(1)));
+    assert!(deactivation_allowed(&json!(true)));
+    assert!(!deactivation_allowed(&json!(0)));
+    assert!(!deactivation_allowed(&json!(false)));
+    assert!(is_payg_block_item(&json!({"subscriptionCode": "5014427"})));
+    assert!(is_payg_block_item(&json!({"name": "Mobile Data PAYG"})));
+    assert!(!is_payg_block_item(
+        &json!({"subscriptionCode": "9822", "name": "Missed Call"})
+    ));
 
     let sr = json!({"srTypeList": [{"srId": "99", "srTypeName": "SIM Block/UnBlock"}]});
     assert_eq!(find_sim_block_sr_id(&sr).unwrap(), "99");
