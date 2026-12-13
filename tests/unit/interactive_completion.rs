@@ -316,10 +316,21 @@ fn new_commands_and_enum_options_complete_without_plan_pack_crosstalk() {
     ] {
         assert!(root.contains(&expected), "missing root command {expected}");
     }
-    assert_eq!(
-        values(&options("sim payg ", true)),
-        ["enable", "disable", "--help"]
-    );
+    let payg = options("sim payg ", true);
+    let payg_vals = values(&payg);
+    for expected in [
+        "status",
+        "enable",
+        "disable",
+        "--yes",
+        "--dry-run",
+        "--help",
+    ] {
+        assert!(
+            payg_vals.contains(&expected),
+            "missing {expected} in {payg_vals:?}"
+        );
+    }
     assert_eq!(
         values(&options("gift list --sort ", true)),
         ["price", "validity", "name"]

@@ -32,10 +32,11 @@ pub(super) enum SimCommand {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Toggle Pay-As-You-Go mobile data
+    /// Check or toggle Pay-As-You-Go data
     Payg {
+        /// status (default), enable, or disable
         #[arg(value_enum)]
-        state: PaygState,
+        state: Option<PaygState>,
         /// Skip confirmation prompt
         #[arg(long)]
         yes: bool,
@@ -71,6 +72,7 @@ pub(super) enum SimCommand {
 
 #[derive(ValueEnum, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PaygState {
+    Status,
     Enable,
     Disable,
 }
@@ -893,7 +895,35 @@ pub(super) fn handle_sim(runtime: &mut Runtime, action: SimCommand, json_out: bo
             yes,
             dry_run,
         } => {
-            let enable = state == PaygState::Enable;
+            let target = state.unwrap_or(PaygState::Status);
+            if target == PaygState::Status {
+                let product = authenticated(runtime.client()?, |client, account, _| {
+                    client.product_by_code(
+                        &account.msisdn,
+                        &account.access_token,
+                        ncell_cli::api::PAYG_BLOCK_CODE,
+                    )
+                })?;
+                let blocked = product["techInfo"]["isSubscribed"]
+                    .as_bool()
+                    .ok_or(Error::InvalidResponse)?;
+                output(
+                    json_out,
+                    json!({
+                        "payg_enabled": !blocked,
+                        "payg_blocked": blocked,
+                        "product_code": ncell_cli::api::PAYG_BLOCK_CODE,
+                        "subscription_code": product["techInfo"]["subscriptionCode"],
+                    }),
+                    if blocked {
+                        "Pay-As-You-Go (PAYG) mobile data: Disabled (PAYGBLOCK active)"
+                    } else {
+                        "Pay-As-You-Go (PAYG) mobile data: Enabled"
+                    },
+                );
+                return Ok(());
+            }
+            let enable = target == PaygState::Enable;
             let verb = if enable { "enable" } else { "disable" };
             if dry_run {
                 output(

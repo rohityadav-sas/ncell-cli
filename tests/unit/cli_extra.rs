@@ -10,6 +10,8 @@ fn parses_and_validates_all_new_commands_and_flags() {
     let valid_invocations: &[&[&str]] = &[
         &["ncell", "sim", "services"],
         &["ncell", "sim", "unsubscribe", "101", "--dry-run"],
+        &["ncell", "sim", "payg"],
+        &["ncell", "sim", "payg", "status"],
         &["ncell", "sim", "payg", "disable", "--yes"],
         &[
             "ncell",
