@@ -354,4 +354,59 @@ fn new_commands_and_enum_options_complete_without_plan_pack_crosstalk() {
     assert!(block_hint.contains("--reason <REASON>"));
     assert!(block_hint.contains("--address <ADDRESS>"));
     assert!(block_hint.contains("Required"));
+
+    assert_eq!(
+        values(&options("recharge online 5 --gateway ", true)),
+        ["esewa", "khalti", "connectips"]
+    );
+    assert_eq!(
+        values(&options("recharge online 5 --gateway e", false)),
+        ["esewa"]
+    );
+    assert_eq!(
+        values(&options("recharge online 5 --gateway=8", false)),
+        ["--gateway=81"]
+    );
+    assert_eq!(
+        values(&options("gift send 9812345678 38 --online k", false)),
+        ["khalti"]
+    );
+    assert_eq!(
+        values(&options("recharge online ", true)),
+        ["100", "150", "200", "500", "1000", "--help"]
+    );
+    assert_eq!(
+        values(&options("sim block --doc-type ", true)),
+        ["Citizenship", "Passport"]
+    );
+    assert_eq!(
+        values(&options("sim block --doc-type p", false)),
+        ["Passport"]
+    );
+    assert_eq!(
+        values(&options("usage --days ", true)),
+        ["1", "7", "14", "30"]
+    );
+    assert_eq!(
+        values(&options("history packs --days ", true)),
+        ["1", "7", "14", "30", "60", "90"]
+    );
+    assert!(options("usage --days 45 --", false).suggestions.is_empty());
+    let saved = account_suggestions(
+        "98",
+        &["9800000001".into(), "9811111111".into()],
+        Some("9800000001"),
+        Some("9822222222"),
+    );
+    assert_eq!(
+        saved
+            .iter()
+            .map(|s| (s.value.as_str(), s.description.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("9800000001", "Active saved account"),
+            ("9811111111", "Saved account"),
+            ("9822222222", "Pending OTP login"),
+        ]
+    );
 }

@@ -144,7 +144,7 @@ impl Completer {
         let mut variadic_used = false;
         for word in &words {
             if let Some(arg) = expecting.take() {
-                if !word.closed || !valid_value(arg, &word.value) {
+                if !word.closed || !valid_value(arg, &word.value, &path) {
                     return result;
                 }
                 continue;
@@ -176,7 +176,7 @@ impl Completer {
                 }
                 if arg.get_action().takes_values() {
                     if let Some(value) = inline {
-                        if !valid_value(arg, value) {
+                        if !valid_value(arg, value, &path) {
                             return result;
                         }
                     } else {
@@ -201,7 +201,7 @@ impl Completer {
             let Some(arg) = args.get(positional).copied() else {
                 return result;
             };
-            if !word.closed || !valid_value(arg, &word.value) {
+            if !word.closed || !valid_value(arg, &word.value, &path) {
                 return result;
             }
             if !repeatable(arg) || (arg.get_id() == "ids" && word.value == "all") {
@@ -437,7 +437,7 @@ fn repeatable(arg: &Arg) -> bool {
             .get_num_args()
             .is_some_and(|range| range.max_values() > 1))
 }
-fn valid_value(arg: &Arg, value: &str) -> bool {
+fn valid_value(arg: &Arg, value: &str, path: &[&str]) -> bool {
     match arg.get_id().as_str() {
         "number" | "alt_number" => ncell_cli::auth::normalize_number(value).is_ok(),
         "offer_type" | "start" | "months" => value.parse::<u64>().is_ok(),
@@ -446,9 +446,23 @@ fn valid_value(arg: &Arg, value: &str) -> bool {
             .get_possible_values()
             .iter()
             .any(|possible| possible.get_name() == value),
-        "days" => value.parse::<u64>().is_ok_and(|d| (1..=90).contains(&d)),
+        "days" => {
+            let max = if path.first() == Some(&"history") {
+                90
+            } else {
+                30
+            };
+            value.parse::<u64>().is_ok_and(|d| (1..=max).contains(&d))
+        }
         "page" => value.parse::<u64>().is_ok_and(|p| p >= 1),
-        "limit" => value.parse::<u64>().is_ok_and(|l| (1..=200).contains(&l)),
+        "limit" => {
+            let max = if path.first() == Some(&"rewardz") {
+                100
+            } else {
+                200
+            };
+            value.parse::<u64>().is_ok_and(|l| (1..=max).contains(&l))
+        }
         "amount" => value.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.0),
         "pin" => value.len() >= 6 && value.bytes().all(|b| b.is_ascii_digit()),
         "sort" => {
@@ -559,6 +573,60 @@ fn value_suggestions(
                 '›',
             )]
         }
+        "gateway" | "online" => gateway_suggestions(prefix),
+        "doc_type" => [
+            ("Citizenship", "National citizenship card"),
+            ("Passport", "Passport document"),
+        ]
+        .into_iter()
+        .filter(|(val, _)| {
+            val.to_ascii_lowercase()
+                .starts_with(&prefix.to_ascii_lowercase())
+        })
+        .map(|(val, desc)| Suggestion::new(val, desc, '›'))
+        .collect(),
+        "number"
+            if path.first() == Some(&"account")
+                || path.first() == Some(&"login")
+                || path.first() == Some(&"recharge") =>
+        {
+            saved_account_suggestions_from_store(prefix, path.first() == Some(&"login"))
+        }
+        "days" => {
+            let presets: &[(&str, &str)] = if path.first() == Some(&"history") {
+                &[
+                    ("1", "Last 24 hours"),
+                    ("7", "Last 7 days"),
+                    ("14", "Last 14 days"),
+                    ("30", "Last 30 days (default)"),
+                    ("60", "Last 60 days"),
+                    ("90", "Last 90 days"),
+                ]
+            } else {
+                &[
+                    ("1", "Last 24 hours"),
+                    ("7", "Last 7 days (default)"),
+                    ("14", "Last 14 days"),
+                    ("30", "Last 30 days"),
+                ]
+            };
+            presets
+                .iter()
+                .filter(|(val, _)| val.starts_with(prefix))
+                .map(|(val, desc)| Suggestion::new(*val, *desc, '›'))
+                .collect()
+        }
+        "amount" if path == ["recharge", "online"] => [
+            ("100", "Quick amount · GET 105"),
+            ("150", "Quick amount · GET 160"),
+            ("200", "Quick amount · GET 220"),
+            ("500", "Quick amount · GET 575"),
+            ("1000", "Quick amount · GET 1150"),
+        ]
+        .into_iter()
+        .filter(|(val, _)| val.starts_with(prefix))
+        .map(|(val, desc)| Suggestion::new(val, desc, '›'))
+        .collect(),
         _ => arg
             .get_possible_values()
             .into_iter()
@@ -575,6 +643,84 @@ fn value_suggestions(
             })
             .collect(),
     }
+}
+
+fn gateway_suggestions(prefix: &str) -> Vec<Suggestion> {
+    const GATEWAYS: [(&str, &str, &str); 3] = [
+        ("esewa", "81", "eSewa wallet (ID 81)"),
+        ("khalti", "44", "Khalti wallet (ID 44)"),
+        ("connectips", "21", "connectIPS bank (ID 21)"),
+    ];
+    let lower = prefix.trim().to_ascii_lowercase();
+    let by_id = lower.chars().next().is_some_and(|ch| ch.is_ascii_digit());
+    GATEWAYS
+        .into_iter()
+        .filter(|(name, id, label)| {
+            if by_id {
+                id.starts_with(&lower)
+            } else {
+                name.starts_with(&lower) || label.to_ascii_lowercase().starts_with(&lower)
+            }
+        })
+        .map(|(name, id, label)| {
+            if by_id {
+                Suggestion::new(id, label, '›')
+            } else {
+                Suggestion::new(name, label, '›')
+            }
+        })
+        .collect()
+}
+
+fn account_suggestions(
+    prefix: &str,
+    accounts: &[String],
+    active: Option<&str>,
+    pending: Option<&str>,
+) -> Vec<Suggestion> {
+    let mut items = Vec::new();
+    for msisdn in accounts {
+        if msisdn.starts_with(prefix) {
+            let desc = if active == Some(msisdn.as_str()) {
+                "Active saved account"
+            } else {
+                "Saved account"
+            };
+            items.push(Suggestion::new(msisdn, desc, '›'));
+        }
+    }
+    if let Some(pending_num) = pending
+        && pending_num.starts_with(prefix)
+        && !accounts.iter().any(|msisdn| msisdn == pending_num)
+    {
+        items.push(Suggestion::new(pending_num, "Pending OTP login", '›'));
+    }
+    items
+}
+
+fn saved_account_suggestions_from_store(prefix: &str, include_pending: bool) -> Vec<Suggestion> {
+    use ncell_cli::session::{FileStore, SessionStore};
+    let Ok(store) = FileStore::new() else {
+        return Vec::new();
+    };
+    let Ok(Some(session)) = store.load() else {
+        return Vec::new();
+    };
+    let accounts: Vec<String> = session
+        .accounts
+        .iter()
+        .map(|acc| acc.msisdn.clone())
+        .collect();
+    account_suggestions(
+        prefix,
+        &accounts,
+        session.active.as_deref(),
+        if include_pending {
+            session.pending.as_ref().map(|p| p.msisdn.as_str())
+        } else {
+            None
+        },
+    )
 }
 
 pub(super) fn file_suggestions(
