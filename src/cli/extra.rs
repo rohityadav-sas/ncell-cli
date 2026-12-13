@@ -2694,14 +2694,19 @@ fn resolve_gateway_id(gateways_resp: &Value, spec: Option<&str>) -> Result<Strin
 }
 
 fn print_payment_redirect(response: &Value) {
+    let payload = if response["payload"].is_object() {
+        &response["payload"]
+    } else {
+        response
+    };
     let url = first_non_empty(
-        response,
+        payload,
         &["paymentUrl", "redirectUrl", "url", "paymentGatewayUrl"],
     );
     if !url.is_empty() {
         println!("Payment URL: {url}");
     }
-    let tx = first_non_empty(response, &["transactionId", "referenceId"]);
+    let tx = first_non_empty(payload, &["transactionId", "referenceId", "transaction_id"]);
     if !tx.is_empty() {
         println!("Transaction ID: {tx}");
     }

@@ -1,7 +1,19 @@
 use super::{CATEGORY_TTL_SECS, Client, models::request_header};
 use crate::error::{Error, Result};
 use serde_json::{Value, json};
-use uuid::Uuid;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Generate a numeric payment transaction ID matching Ncell's app format (`'1' + epoch_ms + counter`).
+fn payment_transaction_id() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("1{millis}{seq}")
+}
 
 pub struct OnlineGiftRequest<'a> {
     pub device_id: &'a str,
@@ -383,21 +395,15 @@ impl Client {
         amount: &str,
         target_msisdn: &str,
     ) -> Result<Value> {
-        let tx_id = Uuid::new_v4().simple().to_string();
+        let tx_id = payment_transaction_id();
         self.post_accepting(
             "/v1.0/paymentmgt/online-payment/initiate",
             &json!({
                 "transactionId": tx_id,
                 "paymentGatewayIdentifier": gateway_id,
-                "subscriptionCode": "35",
                 "rechargeTo": target_msisdn,
-                "msisdn": msisdn,
+                "description": format!("Recharge Action for {target_msisdn}"),
                 "amount": amount,
-                "offer": {
-                    "amount": amount,
-                    "description": format!("Recharge for {target_msisdn}"),
-                    "productName": format!("Recharge for {target_msisdn}"),
-                },
                 "requestHeader": request_header(msisdn, "ONLINE_PAYMENT_INITIATE"),
             }),
             Some(token),
@@ -411,7 +417,7 @@ impl Client {
         token: &str,
         req: &OnlineGiftRequest<'_>,
     ) -> Result<Value> {
-        let tx_id = Uuid::new_v4().simple().to_string();
+        let tx_id = payment_transaction_id();
         let product_id = req.product["id"]
             .as_str()
             .filter(|s| !s.is_empty())

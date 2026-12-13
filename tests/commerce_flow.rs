@@ -219,13 +219,38 @@ fn saapati_transfer_gift_and_recharge_flows() {
         .create();
     let online_mock = server
         .mock("POST", "/v1.0/paymentmgt/online-payment/initiate")
+        .match_body(Matcher::Regex(r#""transactionId":"1[0-9]{12,}""#.into()))
         .match_body(Matcher::Regex(r#""description":"[^"]+""#.into()))
         .with_status(200)
         .with_body(
             json!({"responseHeader": {"responseCode": null}, "paymentUrl": "https://pay.example"})
                 .to_string(),
         )
-        .expect(2)
+        .expect(1)
+        .create();
+    let online_recharge_mock = server
+        .mock("POST", "/v1.0/paymentmgt/online-payment/initiate")
+        .match_body(Matcher::PartialJson(json!({
+            "paymentGatewayIdentifier": "ESEWA",
+            "rechargeTo": "9800000000",
+            "description": "Recharge Action for 9800000000",
+            "amount": "100",
+        })))
+        .match_request(|request| {
+            let body: serde_json::Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+            body["subscriptionCode"].is_null()
+                && body["offer"].is_null()
+                && body["msisdn"].is_null()
+                && body["transactionId"]
+                    .as_str()
+                    .is_some_and(|tx| tx.starts_with('1') && tx.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .with_status(200)
+        .with_body(
+            json!({"responseHeader": {"responseCode": null}, "paymentUrl": "https://pay.example"})
+                .to_string(),
+        )
+        .expect(1)
         .create();
 
     let prods = client
@@ -289,4 +314,5 @@ fn saapati_transfer_gift_and_recharge_flows() {
     gw_mock.assert();
     pin_mock.assert();
     online_mock.assert();
+    online_recharge_mock.assert();
 }
