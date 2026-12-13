@@ -659,6 +659,12 @@ pub(super) fn print_profile(number: &str, data: &Value) {
     });
     let loan = first_non_empty(&data["paymentDetail"], &["loanAmount"])
         .if_empty_then(|| first_non_empty(data, &["loanAmount"]));
+    let last_recharge = first_non_empty(
+        &data["paymentDetail"]["paymentDetailObject"],
+        &["lastRechargeDate"],
+    );
+    let unread_notifs = data["personalNotificationsCount"].as_u64().unwrap_or(0)
+        + data["bulkNotificationsCount"].as_u64().unwrap_or(0);
 
     println!("Account");
     println!("  Number: {number}");
@@ -668,6 +674,14 @@ pub(super) fn print_profile(number: &str, data: &Value) {
         ("Email", text(&sub["email"]).trim().to_owned()),
         ("DOB", first_non_empty(sub, &["dateOfBirth", "dob"])),
         ("Registered", registered),
+        (
+            "Notifications",
+            if unread_notifs > 0 {
+                format!("{unread_notifs} unread")
+            } else {
+                String::new()
+            },
+        ),
     ]);
 
     println!("\nSIM & Plan");
@@ -683,6 +697,7 @@ pub(super) fn print_profile(number: &str, data: &Value) {
             first_non_empty(&data["simDetail"], &["imsi"])
                 .if_empty_then(|| first_non_empty(data, &["imsi"])),
         ),
+        ("Last Recharge", last_recharge),
         ("Loan", loan),
     ]);
 
@@ -1267,7 +1282,13 @@ pub(super) fn handle_usage(
                 script::emit_json(data);
                 return Ok(());
             }
-            println!("Usage summary (last {days} days)");
+            let from_d = first_non_empty(&data["period"], &["from"]);
+            let to_d = first_non_empty(&data["period"], &["to"]);
+            if !from_d.is_empty() && !to_d.is_empty() {
+                println!("Usage summary ({from_d} to {to_d})");
+            } else {
+                println!("Usage summary (last {days} days)");
+            }
             let spent = display_metric(&data["usageSummary"]["balanceSpent"]);
             if !spent.is_empty() {
                 println!("  Balance spent: {spent}");
@@ -1288,6 +1309,77 @@ pub(super) fn handle_usage(
                     })
                     .collect();
                 print_table(&["Category", "Count", "Usage", "Amount"], &rows);
+                if let Some(daily) = data["dailyUsage"].as_array() {
+                    let active_days: Vec<Vec<String>> = daily
+                        .iter()
+                        .filter_map(|day| {
+                            let cats = day["categories"].as_array()?;
+                            let has_usage = cats.iter().any(|c| {
+                                c["volume"]["value"].as_f64().is_some_and(|v| v > 0.0)
+                                    || c["amount"]["value"].as_f64().is_some_and(|v| v > 0.0)
+                            });
+                            if !has_usage {
+                                return None;
+                            }
+                            let label = first_non_empty(day, &["dateLabel", "date"]);
+                            let day_name = first_non_empty(day, &["dayLabel"]);
+                            let when = if day_name.is_empty() {
+                                label
+                            } else {
+                                format!("{label} ({day_name})")
+                            };
+                            let metric_for = |code: &str| {
+                                cats.iter()
+                                    .find(|c| c["code"].as_str() == Some(code))
+                                    .map(|c| display_metric(&c["volume"]))
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| "-".into())
+                            };
+                            Some(vec![
+                                when,
+                                metric_for("DATA"),
+                                metric_for("VOICE"),
+                                metric_for("SMS"),
+                            ])
+                        })
+                        .collect();
+                    if !active_days.is_empty() {
+                        println!("\nDaily Breakdown");
+                        print_table(&["Date", "Data", "Voice", "SMS"], &active_days);
+                    }
+                }
+                if let Some(recent) = data["recentUsage"]["rows"]
+                    .as_array()
+                    .filter(|r| !r.is_empty())
+                {
+                    println!("\nRecent Usage");
+                    let recent_rows: Vec<Vec<String>> = recent
+                        .iter()
+                        .take(10)
+                        .map(|item| {
+                            let d = first_non_empty(item, &["dateLabel"]);
+                            let t = first_non_empty(item, &["timeLabel"]);
+                            let when = if !d.is_empty() && !t.is_empty() {
+                                format!("{d} {t}")
+                            } else {
+                                first_non_empty(item, &["dateTime"]).if_empty_then(|| "-".into())
+                            };
+                            vec![
+                                when,
+                                first_non_empty(
+                                    item,
+                                    &["serviceTypeName", "category", "transactionType"],
+                                )
+                                .if_empty_then(|| "-".into()),
+                                first_non_empty(item, &["otherNumber"])
+                                    .if_empty_then(|| "-".into()),
+                                display_metric(&item["volume"]).if_empty_then(|| "-".into()),
+                                display_metric(&item["amount"]).if_empty_then(|| "-".into()),
+                            ]
+                        })
+                        .collect();
+                    print_table(&["Time", "Type", "Target", "Usage", "Charge"], &recent_rows);
+                }
             } else {
                 let list = data["transactionSummaryList"]
                     .as_array()
@@ -2593,6 +2685,38 @@ pub(super) fn handle_recharge(
             if !min_amt.is_empty() || !max_amt.is_empty() {
                 println!("\nRecharge Limits: Rs. {min_amt} - Rs. {max_amt}");
             }
+            if let Some(bands) = quick["bands"].as_array().filter(|b| !b.is_empty()) {
+                let band_rows: Vec<Vec<String>> = bands
+                    .iter()
+                    .filter_map(|band| {
+                        let start = first_non_empty(band, &["startBand"]);
+                        let end = first_non_empty(band, &["endBand"]);
+                        let bonus = first_non_empty(band, &["resourceAmount"]);
+                        let uom = first_non_empty(band, &["resourceUOM"]);
+                        if start.is_empty() || bonus.is_empty() {
+                            return None;
+                        }
+                        let end_val = end.parse::<f64>().unwrap_or(0.0);
+                        let range = if end.is_empty() || end_val >= 1_000_000.0 {
+                            format!("Rs. {start}+")
+                        } else {
+                            format!("Rs. {start} - {end}")
+                        };
+                        let bonus_text = if uom.eq_ignore_ascii_case("rs") {
+                            format!("+Rs. {bonus}")
+                        } else if uom.is_empty() {
+                            format!("+{bonus}")
+                        } else {
+                            format!("+{bonus} {uom}")
+                        };
+                        Some(vec![range, bonus_text])
+                    })
+                    .collect();
+                if !band_rows.is_empty() {
+                    println!("\nBonus Tiers");
+                    print_table(&["Recharge Range", "Bonus"], &band_rows);
+                }
+            }
         }
         RechargeCommand::Card {
             pin,
@@ -2790,6 +2914,22 @@ pub(super) fn handle_rewardz(
             } else {
                 &details
             };
+            let next_tier_text = member["nextTier"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .map(|next| {
+                    let name = first_non_empty(next, &["tierName", "name"]);
+                    let rem = next["remainingValue"]
+                        .as_f64()
+                        .or_else(|| member["progress"]["remainingValue"].as_f64());
+                    let pct = member["progress"]["progressPercentage"].as_f64();
+                    match (rem, pct) {
+                        (Some(r), Some(p)) => format!("{name} ({p:.1}% — spend Rs. {r:.2} more)"),
+                        (Some(r), None) => format!("{name} (spend Rs. {r:.2} more)"),
+                        _ => name,
+                    }
+                })
+                .unwrap_or_default();
             print_kv_group(&[
                 (
                     "Tier",
@@ -2825,6 +2965,11 @@ pub(super) fn handle_rewardz(
                         .if_empty_then(|| first_non_empty(member, &["status"])),
                 ),
                 ("Enrolled", first_non_empty(member, &["enrollmentDate"])),
+                (
+                    "Valid Till",
+                    first_non_empty(&member["currentTier"]["validity"], &["to"]),
+                ),
+                ("Next Tier", next_tier_text),
             ]);
             let tier_desc = first_non_empty(&member["currentTier"], &["tierDescription"]);
             if !tier_desc.is_empty() {

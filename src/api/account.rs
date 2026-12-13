@@ -48,7 +48,19 @@ impl Client {
             Some(token),
         )?;
         if response["sendFreeSMSResponse"]["status"] != "success" {
-            return Err(Error::InvalidResponse);
+            return match response["sendFreeSMSResponse"]["statusCode"].as_str() {
+                Some("1") => Err(Error::InvalidInput("Insufficient balance for SMS")),
+                Some("2") => Err(Error::InvalidInput(
+                    "Free SMS is only supported for Ncell numbers",
+                )),
+                Some("3") => Err(Error::InvalidInput(
+                    "Daily free SMS quota exhausted (extra SMS cost NPR 1.28 each)",
+                )),
+                Some("99") => Err(Error::InvalidInput(
+                    "Ncell SMS service failed; try again later",
+                )),
+                _ => Err(Error::InvalidResponse),
+            };
         }
         Ok(response)
     }

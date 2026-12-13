@@ -205,6 +205,9 @@ enum PlanCommand {
 enum SmsCommand {
     /// Send a free SMS to a Ncell number
     SendFree { number: String, text: String },
+    /// Check remaining daily free SMS quota
+    #[command(visible_alias = "remaining")]
+    Status,
 }
 
 #[derive(Subcommand, Clone)]
@@ -772,22 +775,60 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
                 }
             }
         }
-        Command::Sms {
-            action:
-                SmsCommand::SendFree {
-                    number,
-                    text: message,
-                },
-        } => {
-            let response = authenticated(runtime.client()?, |client, account, _| {
-                client.send_free_sms(&account.msisdn, &account.access_token, &number, &message)
-            })?;
-            output(
-                args.json,
-                response,
-                format!("SMS sent to {}.", normalize_number(&number)?),
-            );
-        }
+        Command::Sms { action } => match action {
+            SmsCommand::SendFree {
+                number,
+                text: message,
+            } => {
+                let target = normalize_number(&number)?;
+                let (mut response, remaining) =
+                    authenticated(runtime.client()?, |client, account, _| {
+                        let resp = client.send_free_sms(
+                            &account.msisdn,
+                            &account.access_token,
+                            &number,
+                            &message,
+                        )?;
+                        let rem = client
+                            .balance(&account.msisdn, &account.access_token)
+                            .ok()
+                            .and_then(|bal| free_sms_remaining(&bal));
+                        Ok((resp, rem))
+                    })?;
+                if args.json {
+                    if let Some(rem) = remaining
+                        && let Some(obj) = response.as_object_mut()
+                    {
+                        obj.insert("free_sms_remaining".into(), json!(rem));
+                    }
+                    script::emit_json(response);
+                } else if let Some(rem) = remaining {
+                    println!("SMS sent to {target} ({rem} / 10 free SMS remaining today).");
+                } else {
+                    println!("SMS sent to {target}.");
+                }
+            }
+            SmsCommand::Status => {
+                let remaining = authenticated(runtime.client()?, |client, account, _| {
+                    let bal = client.balance(&account.msisdn, &account.access_token)?;
+                    Ok(free_sms_remaining(&bal))
+                })?;
+                if args.json {
+                    script::emit_json(json!({
+                        "free_sms_remaining": remaining,
+                        "daily_limit": 10,
+                    }));
+                } else if let Some(rem) = remaining {
+                    if rem <= 10 {
+                        println!("Free SMS remaining: {rem} / 10");
+                    } else {
+                        println!("Free SMS remaining: {rem}");
+                    }
+                } else {
+                    println!("Free SMS remaining: unavailable");
+                }
+            }
+        },
         Command::Plans {
             action:
                 Some(PlanCommand::Subscribe {
@@ -1589,6 +1630,20 @@ fn empty_allowance(item: &Value) -> bool {
     item["hasUnlimitedResource"] != true && zero(&item["balance"]) && zero(&item["initialAmount"])
 }
 
+fn positive_f64(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse::<f64>().ok())
+        .filter(|&v| v > 0.0)
+}
+
+fn free_sms_remaining(data: &Value) -> Option<u64> {
+    let val = &data["creditBalanceDetail"]["freeSmsCount"];
+    val.as_u64()
+        .or_else(|| val.as_f64().filter(|&v| v >= 0.0).map(|v| v.round() as u64))
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
 fn print_balance(data: &Value) {
     for (label, key, unit) in [
         ("Balance", "creditBalanceDetail", "creditUom"),
@@ -1621,6 +1676,30 @@ fn print_balance(data: &Value) {
         if let Some(value) = credit[key].as_str().filter(|v| !v.is_empty()) {
             println!("{:<15} {}", format!("{label}:"), balance_date(value));
         }
+    }
+    if let Some(rem) = free_sms_remaining(data) {
+        let text = if rem <= 10 {
+            format!("{rem} / 10 remaining")
+        } else {
+            format!("{rem} remaining")
+        };
+        println!("{:<15} {text}", "Free SMS:");
+    }
+    if let Some(loan) =
+        positive_f64(&credit["loanAfterTax"]).or_else(|| positive_f64(&credit["loanAmount"]))
+    {
+        let uom = credit["creditUom"].as_str().unwrap_or("Rs.").trim();
+        println!("{:<15} {uom} {loan:.2}", "Saapati due:");
+    }
+    if let Some(unbilled) = positive_f64(&credit["unBilledAmount"]) {
+        let uom = credit["creditUom"].as_str().unwrap_or("Rs.").trim();
+        println!("{:<15} {uom} {unbilled:.2}", "Unbilled:");
+    }
+    if let Some(plan) = credit["tariffPlanName"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        println!("{:<15} {}", "Plan:", plan.trim());
     }
     let packs: Vec<_> = [
         ("Data", "dataBalanceList"),
@@ -2535,5 +2614,24 @@ mod plan_id_tests {
         assert!(plan_id_matches(&json!(7), "7"));
         assert!(!plan_id_matches(&json!(null), "7"));
         assert!(!plan_id_matches(&json!(7), "07"));
+    }
+
+    #[test]
+    fn free_sms_and_positive_amount_helpers_handle_numbers_and_strings() {
+        assert_eq!(
+            super::free_sms_remaining(&json!({"creditBalanceDetail": {"freeSmsCount": 7}})),
+            Some(7)
+        );
+        assert_eq!(
+            super::free_sms_remaining(&json!({"creditBalanceDetail": {"freeSmsCount": "0"}})),
+            Some(0)
+        );
+        assert_eq!(
+            super::free_sms_remaining(&json!({"creditBalanceDetail": {"freeSmsCount": null}})),
+            None
+        );
+        assert_eq!(super::positive_f64(&json!(15.5)), Some(15.5));
+        assert_eq!(super::positive_f64(&json!(0.0)), None);
+        assert_eq!(super::positive_f64(&json!("20.0")), Some(20.0));
     }
 }

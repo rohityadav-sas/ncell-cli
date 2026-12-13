@@ -881,8 +881,10 @@ ncell rewardz history --type earn
 ncell rewardz expiring --months 3</code></pre>
 
             <h2 id="sms">Send Free SMS</h2>
+            <p>Check your remaining daily free SMS quota (10/day) or send a free Ncell-to-Ncell SMS.</p>
 
-            <pre data-lang="Shell"><code>ncell sms send-free 98XXXXXXXX "Hello"</code></pre>
+            <pre data-lang="Shell"><code>ncell sms status
+ncell sms send-free 98XXXXXXXX "Hello"</code></pre>
 
             <h2 id="centers">Ncell Centers</h2>
             <p>Search Ncell Center locations, opening hours, contacts, and coordinates.</p>
@@ -1380,6 +1382,11 @@ ncell game ranks
                             </thead>
 
                             <tbody>
+                                <tr>
+                                    <td><code>sms status</code></td>
+
+                                    <td>Check remaining daily free SMS quota (alias: <code>remaining</code>)</td>
+                                </tr>
                                 <tr>
                                     <td><code>sms send-free</code></td>
 

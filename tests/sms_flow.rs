@@ -59,4 +59,40 @@ fn free_sms_rejection_keeps_server_response_without_retry() {
         _ => panic!("Expected server rejection"),
     }
     request.assert();
+
+    let offnet = server
+        .mock("POST", "/v1.0/smsmgt/free/sms/send")
+        .with_status(200)
+        .with_body(
+            json!({
+                "responseHeader": {"responseCode": "200"},
+                "sendFreeSMSResponse": {"status": "failed", "statusCode": "2"}
+            })
+            .to_string(),
+        )
+        .expect(1)
+        .create();
+    assert!(matches!(
+        client.send_free_sms("9812345678", "test-token", "9812345679", "Hi"),
+        Err(Error::InvalidInput(msg)) if msg.contains("Ncell")
+    ));
+    offnet.assert();
+
+    let quota = server
+        .mock("POST", "/v1.0/smsmgt/free/sms/send")
+        .with_status(200)
+        .with_body(
+            json!({
+                "responseHeader": {"responseCode": "200"},
+                "sendFreeSMSResponse": {"status": "failed", "statusCode": "3"}
+            })
+            .to_string(),
+        )
+        .expect(1)
+        .create();
+    assert!(matches!(
+        client.send_free_sms("9812345678", "test-token", "9812345679", "Hi"),
+        Err(Error::InvalidInput(msg)) if msg.contains("quota")
+    ));
+    quota.assert();
 }
