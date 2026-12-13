@@ -19,39 +19,39 @@ use std::path::{Path, PathBuf};
 /// SIM services, PAYG control, and SIM blocking.
 #[derive(Subcommand, Clone)]
 pub(super) enum SimCommand {
-    /// List active plans, VAS, and digital services
+    /// List active plans and VAS
     Services,
-    /// Deactivate an active VAS or subscription by code or name
+    /// Deactivate an active service
     Unsubscribe {
-        /// Active subscription code or service name from `ncell sim services`
+        /// Service code or name
         service: String,
-        /// Skip the confirmation prompt (required for scripts and pipes)
+        /// Skip confirmation prompt
         #[arg(long)]
         yes: bool,
-        /// Show what would be deactivated without sending the request
+        /// Preview without making changes
         #[arg(long)]
         dry_run: bool,
     },
-    /// Enable or disable Pay-As-You-Go (PAYG) mobile data
+    /// Toggle Pay-As-You-Go mobile data
     Payg {
         #[arg(value_enum)]
         state: PaygState,
-        /// Skip the confirmation prompt (required for scripts and pipes)
+        /// Skip confirmation prompt
         #[arg(long)]
         yes: bool,
-        /// Show what would change without modifying your SIM
+        /// Preview without making changes
         #[arg(long)]
         dry_run: bool,
     },
-    /// Submit a SIM block trouble ticket (requires ID details)
+    /// Submit a SIM block ticket
     Block {
-        /// Reason for blocking the SIM (e.g. Lost phone)
+        /// Reason for SIM block
         #[arg(long)]
         reason: String,
-        /// Alternate 10-digit contact phone number
+        /// Alternate 10-digit phone number
         #[arg(long)]
         alt_number: String,
-        /// Identity document type (e.g. Citizenship, Passport)
+        /// ID type (Citizenship, Passport)
         #[arg(long)]
         doc_type: String,
         /// Identity document number
@@ -60,10 +60,10 @@ pub(super) enum SimCommand {
         /// Contact address
         #[arg(long)]
         address: String,
-        /// Skip the confirmation prompt (required for scripts and pipes)
+        /// Skip confirmation prompt
         #[arg(long)]
         yes: bool,
-        /// Validate details without submitting a ticket
+        /// Validate without submitting
         #[arg(long)]
         dry_run: bool,
     },
@@ -78,21 +78,21 @@ pub(super) enum PaygState {
 /// Usage summary and itemized CDR subcommands.
 #[derive(Subcommand, Clone)]
 pub(super) enum UsageCommand {
-    /// View itemized usage records (OTP-verified)
+    /// View OTP-verified usage CDRs
     Details {
-        /// Lookback window in days (1-30)
+        /// Lookback days (1-30)
         #[arg(long, default_value_t = 7)]
         days: u64,
-        /// Filter records by service type
+        /// Filter by service type
         #[arg(long, value_enum, default_value = "all")]
         category: CdrCategory,
-        /// 6-digit SMS OTP for CDR verification (prompts interactively if omitted)
+        /// 6-digit SMS OTP code
         #[arg(long)]
         otp: Option<String>,
-        /// Page offset (1-based)
+        /// Page number (1-based)
         #[arg(long, default_value_t = 1)]
         page: u64,
-        /// Maximum records per page
+        /// Max records per page
         #[arg(long, default_value_t = 50)]
         limit: u64,
     },
@@ -109,23 +109,23 @@ pub(super) enum CdrCategory {
 /// Account history logs.
 #[derive(Subcommand, Clone)]
 pub(super) enum HistoryCommand {
-    /// View pack subscription history
+    /// Pack subscription history
     Packs {
-        /// Lookback window in days (1-90)
+        /// Lookback days (1-90)
         #[arg(long, default_value_t = 30)]
         days: u64,
         /// Page number (1-based)
         #[arg(long, default_value_t = 1)]
         page: u64,
-        /// Records per page
+        /// Max records per page
         #[arg(long, default_value_t = 20)]
         limit: u64,
     },
-    /// View recharge history
+    /// Recharge history
     Recharge,
-    /// View balance transfer history
+    /// Balance transfer history
     Transfer,
-    /// View missed call alerts
+    /// Missed call alerts
     MissedCalls,
 }
 
@@ -134,21 +134,21 @@ pub(super) enum HistoryCommand {
 pub(super) enum SaapatiCommand {
     /// List available loan options
     List {
-        /// Loan category to query
+        /// Loan category
         #[arg(long = "type", value_enum, default_value = "balance")]
         loan_type: LoanType,
     },
-    /// Apply for a credit or resource loan by amount or option ID
+    /// Apply for a credit or resource loan
     Apply {
-        /// Loan amount (e.g. 20, 40) or option ID from `ncell saapati list`
+        /// Loan amount or option ID
         target: String,
         /// Loan category
         #[arg(long, value_enum, default_value = "balance")]
         category: LoanType,
-        /// Skip the confirmation prompt (required for scripts and pipes)
+        /// Skip confirmation prompt
         #[arg(long)]
         yes: bool,
-        /// Show what would be requested without taking a loan
+        /// Preview without taking a loan
         #[arg(long)]
         dry_run: bool,
     },
@@ -176,47 +176,47 @@ impl LoanType {
 /// Balance transfer & Credit Me requests.
 #[derive(Subcommand, Clone)]
 pub(super) enum TransferCommand {
-    /// Transfer main balance to another Ncell number (OTP-verified)
+    /// Transfer balance (OTP-verified)
     Send {
         /// Recipient 10-digit Ncell number
         number: String,
         /// Transfer amount in Rs.
         amount: String,
-        /// SMS OTP code; omit in a terminal to request and enter interactively
+        /// SMS OTP code
         #[arg(long)]
         otp: Option<String>,
-        /// Skip the confirmation prompt (required for scripts and pipes)
+        /// Skip confirmation prompt
         #[arg(long)]
         yes: bool,
-        /// Validate recipient and amount without sending OTP or balance
+        /// Preview without sending
         #[arg(long)]
         dry_run: bool,
     },
-    /// Request balance from another Ncell number (Credit Me)
+    /// Request balance (Credit Me)
     Request {
-        /// Ncell number to request balance from
+        /// Ncell number to request from
         number: String,
         /// Requested amount in Rs.
         amount: String,
-        /// Skip the confirmation prompt (required for scripts and pipes)
+        /// Skip confirmation prompt
         #[arg(long)]
         yes: bool,
-        /// Show what would be requested without sending the request
+        /// Preview without requesting
         #[arg(long)]
         dry_run: bool,
     },
-    /// List incoming/pending balance requests
+    /// List pending balance requests
     Requests,
-    /// Accept or reject a pending balance request
+    /// Accept or reject a request
     Respond {
-        /// Balance request ID from `ncell transfer requests`
+        /// Request ID from `transfer requests`
         id: String,
         #[arg(value_enum)]
         decision: RequestDecision,
-        /// Skip the confirmation prompt (required for scripts and pipes)
+        /// Skip confirmation prompt
         #[arg(long)]
         yes: bool,
-        /// Show decision without sending it to Ncell
+        /// Preview without sending
         #[arg(long)]
         dry_run: bool,
     },
@@ -231,9 +231,9 @@ pub(super) enum RequestDecision {
 /// Gift a Pack & gift vouchers.
 #[derive(Subcommand, Clone)]
 pub(super) enum GiftCommand {
-    /// Browse packs available to gift
+    /// Browse giftable packs
     List {
-        /// Filter catalog by type
+        /// Filter by type
         #[arg(long = "type", value_enum, default_value = "all")]
         gift_type: GiftFilterType,
         /// Sort column
@@ -243,41 +243,41 @@ pub(super) enum GiftCommand {
         #[arg(long)]
         desc: bool,
     },
-    /// Send a gift pack to another Ncell number
+    /// Send a gift pack to a number
     Send {
         number: String,
-        /// Gift product ID from `ncell gift list`
+        /// Gift product ID from `gift list`
         id: String,
-        /// Sender name displayed to recipient (defaults to your profile name)
+        /// Sender display name
         #[arg(long)]
         from: Option<String>,
         /// Optional personal message
         #[arg(long)]
         message: Option<String>,
-        /// Pay via an online payment gateway (name or ID) instead of main balance
+        /// Pay via online gateway name or ID
         #[arg(long)]
         online: Option<String>,
-        /// Skip the confirmation prompt (required for scripts and pipes)
+        /// Skip confirmation prompt
         #[arg(long)]
         yes: bool,
-        /// Show the gift summary without purchasing
+        /// Preview without purchasing
         #[arg(long)]
         dry_run: bool,
     },
     /// List received gift vouchers
     Vouchers,
-    /// Activate a received gift voucher
+    /// Activate a gift voucher
     Activate {
-        /// Voucher code from `ncell gift vouchers`
+        /// Voucher code from `gift vouchers`
         code: String,
-        /// Skip the confirmation prompt (required for scripts and pipes)
+        /// Skip confirmation prompt
         #[arg(long)]
         yes: bool,
-        /// Show voucher code without activating
+        /// Preview without activating
         #[arg(long)]
         dry_run: bool,
     },
-    /// View sent or received gift history
+    /// Sent or received gift history
     History {
         /// Filter history direction
         #[arg(long, value_enum, default_value = "sent")]
@@ -312,36 +312,36 @@ pub(super) enum GiftHistoryType {
 /// Recharge by scratch card PIN or online payment gateway.
 #[derive(Subcommand, Clone)]
 pub(super) enum RechargeCommand {
-    /// View recharge denominations, rates, and online payment gateways
+    /// Rates, amounts, and gateways
     Info,
     /// Redeem a recharge card PIN
     Card {
         /// Recharge voucher PIN digits
         pin: String,
-        /// Target Ncell number (defaults to your active number)
+        /// Target Ncell number
         #[arg(long)]
         number: Option<String>,
-        /// Skip the confirmation prompt (required for scripts and pipes)
+        /// Skip confirmation prompt
         #[arg(long)]
         yes: bool,
-        /// Validate PIN and target without submitting recharge
+        /// Preview without recharging
         #[arg(long)]
         dry_run: bool,
     },
-    /// Initiate an online recharge via a payment gateway
+    /// Online gateway recharge
     Online {
         /// Recharge amount in Rs.
         amount: String,
-        /// Payment gateway name or ID from `ncell recharge info`
+        /// Payment gateway name or ID
         #[arg(long)]
         gateway: Option<String>,
-        /// Target Ncell number (defaults to your active number)
+        /// Target Ncell number
         #[arg(long)]
         number: Option<String>,
-        /// Skip the confirmation prompt (required for scripts and pipes)
+        /// Skip confirmation prompt
         #[arg(long)]
         yes: bool,
-        /// Resolve gateway and show payment payload without initiating
+        /// Preview without initiating
         #[arg(long)]
         dry_run: bool,
     },
@@ -350,32 +350,32 @@ pub(super) enum RechargeCommand {
 /// Ncell Rewardz loyalty tier, points, offers, and redemptions.
 #[derive(Subcommand, Clone)]
 pub(super) enum RewardzCommand {
-    /// Show loyalty tier, points balance, and card status
+    /// Tier, card, and points balance
     Status,
-    /// List available Rewardz redemption offers
+    /// List Rewardz redemption offers
     Offers {
-        /// Optional offer category/type ID
+        /// Offer category ID
         #[arg(long = "type")]
         offer_type: Option<u64>,
         /// Pagination start offset
         #[arg(long, default_value_t = 0)]
         start: u64,
-        /// Maximum offers to display
+        /// Max offers to display
         #[arg(long, default_value_t = 20)]
         limit: u64,
     },
-    /// Redeem a Rewardz offer by offer ID
+    /// Redeem an offer by ID
     Redeem {
-        /// Offer ID from `ncell rewardz offers`
+        /// Offer ID from `rewardz offers`
         id: u64,
-        /// Skip the confirmation prompt (required for scripts and pipes)
+        /// Skip confirmation prompt
         #[arg(long)]
         yes: bool,
-        /// Look up offer cost without burning points
+        /// Preview without burning points
         #[arg(long)]
         dry_run: bool,
     },
-    /// View Rewardz points earn/burn transaction history
+    /// Points earn/burn history
     History {
         /// Filter transaction type
         #[arg(long = "type", value_enum, default_value = "all")]
@@ -383,11 +383,11 @@ pub(super) enum RewardzCommand {
         /// Pagination start offset
         #[arg(long, default_value_t = 0)]
         start: u64,
-        /// Maximum records to display
+        /// Max records to display
         #[arg(long, default_value_t = 20)]
         limit: u64,
     },
-    /// View expiring loyalty points
+    /// Expiring loyalty points
     Expiring {
         /// Lookahead window in months
         #[arg(long)]
@@ -395,7 +395,7 @@ pub(super) enum RewardzCommand {
         /// Pagination start offset
         #[arg(long, default_value_t = 0)]
         start: u64,
-        /// Maximum records to display
+        /// Max records to display
         #[arg(long, default_value_t = 20)]
         limit: u64,
     },

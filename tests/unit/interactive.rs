@@ -415,3 +415,62 @@ fn scroll_rate_grants_every_notched_tick_but_caps_smooth_scroll_floods() {
     assert_eq!(rate.grant(-30, start), -ScrollRate::BUDGET);
     assert_eq!(rate.grant(0, start), 0);
 }
+
+#[test]
+fn new_command_and_option_descriptions_fit_without_clipping_at_80_columns() {
+    let completer = Completer::new();
+    for input in [
+        "",
+        "account ",
+        "plans ",
+        "plans subscribe 1256 ",
+        "sms ",
+        "game ",
+        "game spin ",
+        "script ",
+        "sim ",
+        "sim unsubscribe 101 ",
+        "sim payg enable ",
+        "sim block ",
+        "usage ",
+        "usage details ",
+        "history ",
+        "history packs ",
+        "saapati ",
+        "saapati apply 40 ",
+        "transfer ",
+        "transfer send 9800000001 50 ",
+        "transfer request 9800000001 50 ",
+        "transfer respond REQ1 accept ",
+        "gift ",
+        "gift list ",
+        "gift send 9800000001 38 ",
+        "gift activate CODE1 ",
+        "gift history ",
+        "recharge ",
+        "recharge card 123456 ",
+        "recharge online 100 ",
+        "rewardz ",
+        "rewardz offers ",
+        "rewardz redeem 77 ",
+        "rewardz history ",
+        "rewardz expiring ",
+    ] {
+        let result = completer.complete(input, input.len(), true, &[]);
+        let rendered = dropdown(&result, 0, input, 0, 80, 24)
+            .into_iter()
+            .map(|line| strip_ansi(&line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for item in result.suggestions.iter().take(20) {
+            if !item.description.is_empty() {
+                assert!(
+                    rendered.contains(&item.description),
+                    "truncated on `{input}` for `{}`: `{}`\n{rendered}",
+                    item.value,
+                    item.description
+                );
+            }
+        }
+    }
+}

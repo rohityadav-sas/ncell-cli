@@ -1093,7 +1093,7 @@ fn dropdown(
         };
     let anchored_width = columns.saturating_sub(anchor);
     let box_width = desired
-        .min(64)
+        .min(88)
         .min(if anchored_width >= 20 {
             anchored_width
         } else {

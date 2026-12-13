@@ -98,50 +98,50 @@ enum Command {
     },
     /// Rotate tokens
     Refresh,
-    /// SIM services, PAYG data, and SIM blocking
+    /// SIM services, PAYG, and blocking
     Sim {
         #[command(subcommand)]
         action: SimCommand,
     },
-    /// Data, voice, SMS usage summary and CDR details
+    /// Usage summary and CDR details
     Usage {
-        /// Lookback window in days (1-30)
+        /// Lookback days (1-30)
         #[arg(long, default_value_t = 7)]
         days: u64,
         #[command(subcommand)]
         action: Option<UsageCommand>,
     },
-    /// Pack, recharge, transfer, and missed-call history
+    /// Pack, recharge, transfer, missed calls
     History {
         #[command(subcommand)]
         action: HistoryCommand,
     },
-    /// Ncell Saapati credit and resource loans
+    /// Ncell Saapati loans
     Saapati {
         #[command(subcommand)]
         action: Option<SaapatiCommand>,
     },
-    /// Balance transfer and Credit Me requests
+    /// Balance transfer and Credit Me
     Transfer {
         #[command(subcommand)]
         action: TransferCommand,
     },
-    /// Gift packs and gift vouchers
+    /// Gift packs and vouchers
     Gift {
         #[command(subcommand)]
         action: GiftCommand,
     },
-    /// Card and online balance recharge
+    /// Card and online recharge
     Recharge {
         #[command(subcommand)]
         action: RechargeCommand,
     },
-    /// Ncell Rewardz points, offers, and redemptions
+    /// Ncell Rewardz loyalty program
     Rewardz {
         #[command(subcommand)]
         action: Option<RewardzCommand>,
     },
-    /// Find Ncell Centers by city or address
+    /// Find Ncell Center locations
     Centers { query: Option<String> },
     /// Open documentation
     Docs,
@@ -180,7 +180,7 @@ struct PlanOptions {
 
 #[derive(Subcommand, Clone)]
 enum PlanCommand {
-    /// Search plans across all categories (or one with --category)
+    /// Search plans across categories
     Search {
         keyword: String,
         #[command(flatten)]
@@ -192,10 +192,10 @@ enum PlanCommand {
         /// Plan category ID
         #[arg(long)]
         category: Option<u64>,
-        /// Skip the confirmation prompt (required for scripts and pipes)
+        /// Skip confirmation prompt
         #[arg(long)]
         yes: bool,
-        /// Show what would be bought without spending anything
+        /// Preview without spending anything
         #[arg(long)]
         dry_run: bool,
     },
@@ -235,7 +235,7 @@ struct GamePlayOptions {
     /// Number of games to play
     #[arg(long, default_value = "1", value_parser = parse_count)]
     count: Count,
-    /// Delay between games: seconds by default, or use s, m, h (e.g. 1.5m)
+    /// Wait between games (e.g. 5s, 2m, 1h)
     #[arg(long, default_value = "0", value_parser = parse_delay)]
     delay: Duration,
 }
