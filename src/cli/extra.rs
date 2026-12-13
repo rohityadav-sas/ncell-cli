@@ -454,6 +454,18 @@ fn first_non_empty(value: &Value, keys: &[&str]) -> String {
     String::new()
 }
 
+fn format_date_text(value: &str) -> String {
+    if value.trim().is_empty() {
+        String::new()
+    } else {
+        ncell_cli::text::format_kathmandu_timestamp(value)
+    }
+}
+
+fn first_non_empty_date(value: &Value, keys: &[&str]) -> String {
+    format_date_text(&first_non_empty(value, keys))
+}
+
 fn collapse_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -647,19 +659,19 @@ pub(super) fn print_profile(number: &str, data: &Value) {
             display
         }
     };
-    let registered = first_non_empty(
+    let registered = first_non_empty_date(
         sub,
         &["registrationPeriod", "registerDate", "registrationDate"],
     )
     .if_empty_then(|| {
-        first_non_empty(
+        first_non_empty_date(
             data,
             &["registrationPeriod", "registerDate", "registrationDate"],
         )
     });
     let loan = first_non_empty(&data["paymentDetail"], &["loanAmount"])
         .if_empty_then(|| first_non_empty(data, &["loanAmount"]));
-    let last_recharge = first_non_empty(
+    let last_recharge = first_non_empty_date(
         &data["paymentDetail"]["paymentDetailObject"],
         &["lastRechargeDate"],
     );
@@ -672,7 +684,7 @@ pub(super) fn print_profile(number: &str, data: &Value) {
         ("Name", profile_full_name(data)),
         ("Status", profile_status(&text(&data["status"])).into()),
         ("Email", text(&sub["email"]).trim().to_owned()),
-        ("DOB", first_non_empty(sub, &["dateOfBirth", "dob"])),
+        ("DOB", first_non_empty_date(sub, &["dateOfBirth", "dob"])),
         ("Registered", registered),
         (
             "Notifications",
@@ -1033,7 +1045,8 @@ pub(super) fn handle_sim(runtime: &mut Runtime, action: SimCommand, json_out: bo
                     } else {
                         "No"
                     };
-                    let expires = first_non_empty(item, &["expiryDate", "validTill", "expDate"]);
+                    let expires =
+                        first_non_empty_date(item, &["expiryDate", "validTill", "expDate"]);
                     rows.push(vec![
                         kind.to_owned(),
                         if code.is_empty() { "-".into() } else { code },
@@ -1385,8 +1398,18 @@ pub(super) fn handle_usage(
                 script::emit_json(data);
                 return Ok(());
             }
-            let from_d = first_non_empty(&data["period"], &["from"]);
-            let to_d = first_non_empty(&data["period"], &["to"]);
+            let from_d = first_non_empty_date(&data["period"], &["from"]);
+            let to_d = first_non_empty_date(&data["period"], &["to"]);
+            let fallback_year = to_d
+                .split('-')
+                .next()
+                .and_then(|y| y.parse::<i32>().ok())
+                .or_else(|| from_d.split('-').next().and_then(|y| y.parse::<i32>().ok()))
+                .unwrap_or_else(|| {
+                    chrono::Datelike::year(
+                        &chrono::Utc::now().with_timezone(&ncell_cli::text::kathmandu_offset()),
+                    )
+                });
             if !from_d.is_empty() && !to_d.is_empty() {
                 println!("Usage summary ({from_d} to {to_d})");
             } else {
@@ -1424,7 +1447,12 @@ pub(super) fn handle_usage(
                             if !has_usage {
                                 return None;
                             }
-                            let label = first_non_empty(day, &["dateLabel", "date"]);
+                            let label = ncell_cli::text::format_kathmandu_day(
+                                &first_non_empty(day, &["date"]),
+                                &first_non_empty(day, &["dateLabel"]),
+                                fallback_year,
+                            )
+                            .if_empty_then(|| "-".into());
                             let day_name = first_non_empty(day, &["dayLabel"]);
                             let when = if day_name.is_empty() {
                                 label
@@ -1463,9 +1491,10 @@ pub(super) fn handle_usage(
                             let d = first_non_empty(item, &["dateLabel"]);
                             let t = first_non_empty(item, &["timeLabel"]);
                             let when = if !d.is_empty() && !t.is_empty() {
-                                format!("{d} {t}")
+                                format_date_text(&format!("{d} {t}"))
                             } else {
-                                first_non_empty(item, &["dateTime"]).if_empty_then(|| "-".into())
+                                first_non_empty_date(item, &["dateTime"])
+                                    .if_empty_then(|| "-".into())
                             };
                             vec![
                                 when,
@@ -1687,13 +1716,13 @@ fn format_uom_amount(value: &Value) -> String {
 }
 
 fn cdr_row(item: &Value) -> Vec<String> {
-    let when = first_non_empty(item, &["transactionDate", "dateTime", "startTime"])
+    let when = first_non_empty_date(item, &["transactionDate", "dateTime", "startTime"])
         .if_empty_then(|| {
             let date = first_non_empty(item, &["dateLabel", "date"]);
             let time = first_non_empty(item, &["timeLabel", "time"]);
             match (date.is_empty(), time.is_empty()) {
-                (false, false) => format!("{date} {time}"),
-                (false, true) => date,
+                (false, false) => format_date_text(&format!("{date} {time}")),
+                (false, true) => format_date_text(&date),
                 (true, false) => time,
                 (true, true) => String::new(),
             }
@@ -1770,7 +1799,7 @@ pub(super) fn handle_history(
                 .iter()
                 .map(|item| {
                     vec![
-                        first_non_empty(
+                        first_non_empty_date(
                             item,
                             &[
                                 "subscribedDate",
@@ -1824,8 +1853,11 @@ pub(super) fn handle_history(
                 .iter()
                 .map(|item| {
                     vec![
-                        first_non_empty(item, &["rechargeDate", "date", "transactionDate", "time"])
-                            .if_empty_then(|| "-".into()),
+                        first_non_empty_date(
+                            item,
+                            &["rechargeDate", "date", "transactionDate", "time"],
+                        )
+                        .if_empty_then(|| "-".into()),
                         first_non_empty(item, &["rechargeAmount", "amount"])
                             .if_empty_then(|| "-".into()),
                         first_non_empty(item, &["rechargeMode", "channel", "paymentMode", "mode"])
@@ -1860,7 +1892,7 @@ pub(super) fn handle_history(
                 .iter()
                 .map(|item| {
                     vec![
-                        first_non_empty(item, &["transferDate", "transactionDate", "date"])
+                        first_non_empty_date(item, &["transferDate", "transactionDate", "date"])
                             .if_empty_then(|| "-".into()),
                         first_non_empty(
                             item,
@@ -1917,8 +1949,11 @@ pub(super) fn handle_history(
                         .if_empty_then(|| "-".into()),
                         first_non_empty(item, &["missedCallCount", "count"])
                             .if_empty_then(|| "1".into()),
-                        first_non_empty(item, &["dateTime", "lastCalledTime", "callTime", "date"])
-                            .if_empty_then(|| "-".into()),
+                        first_non_empty_date(
+                            item,
+                            &["dateTime", "lastCalledTime", "callTime", "date"],
+                        )
+                        .if_empty_then(|| "-".into()),
                     ]
                 })
                 .collect();
@@ -2274,7 +2309,7 @@ pub(super) fn handle_transfer(
                         first_non_empty(item, &["requestedAmount", "amount", "requestAmount"])
                             .if_empty_then(|| "-".into()),
                         first_non_empty(item, &["status"]).if_empty_then(|| "-".into()),
-                        first_non_empty(
+                        first_non_empty_date(
                             item,
                             &["requestedDate", "requestDate", "createdDate", "date"],
                         )
@@ -2563,7 +2598,7 @@ pub(super) fn handle_gift(
                             .if_empty_then(|| "-".into()),
                         first_non_empty(item, &["status", "gifterName"])
                             .if_empty_then(|| "-".into()),
-                        first_non_empty(item, &["voucherExpiry", "expiryDate", "validTill"])
+                        first_non_empty_date(item, &["voucherExpiry", "expiryDate", "validTill"])
                             .if_empty_then(|| "-".into()),
                     ]
                 })
@@ -2646,7 +2681,7 @@ pub(super) fn handle_gift(
                 .iter()
                 .map(|item| {
                     vec![
-                        first_non_empty(
+                        first_non_empty_date(
                             item,
                             &["purchasedDate", "date", "giftDate", "createdDate"],
                         )
@@ -3096,10 +3131,13 @@ pub(super) fn handle_rewardz(
                     first_non_empty(&card, &["loyaltyStatus", "status"])
                         .if_empty_then(|| first_non_empty(member, &["status"])),
                 ),
-                ("Enrolled", first_non_empty(member, &["enrollmentDate"])),
+                (
+                    "Enrolled",
+                    first_non_empty_date(member, &["enrollmentDate"]),
+                ),
                 (
                     "Valid Till",
-                    first_non_empty(&member["currentTier"]["validity"], &["to"]),
+                    first_non_empty_date(&member["currentTier"]["validity"], &["to"]),
                 ),
                 ("Next Tier", next_tier_text),
             ]);
@@ -3220,7 +3258,7 @@ pub(super) fn handle_rewardz(
                 .iter()
                 .map(|item| {
                     vec![
-                        first_non_empty(item, &["date", "transactionDate", "createdDate"])
+                        first_non_empty_date(item, &["date", "transactionDate", "createdDate"])
                             .if_empty_then(|| "-".into()),
                         first_non_empty(item, &["activity", "transactionType", "type"])
                             .if_empty_then(|| "-".into()),
@@ -3263,7 +3301,7 @@ pub(super) fn handle_rewardz(
                 .iter()
                 .map(|item| {
                     vec![
-                        first_non_empty(item, &["expiryDate", "validTill", "date"])
+                        first_non_empty_date(item, &["expiryDate", "validTill", "date"])
                             .if_empty_then(|| "-".into()),
                         first_non_empty(item, &["points", "expiringPoints"])
                             .if_empty_then(|| "-".into()),

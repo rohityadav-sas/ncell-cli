@@ -1633,25 +1633,12 @@ fn balance_amount(item: &Value, unit: &str) -> String {
     amount
 }
 
-/// Nepal is UTC+5:45.
-const NPT_OFFSET_SECS: i32 = 5 * 3600 + 45 * 60;
-
 fn status_date(value: &str) -> String {
-    if let Ok(date) = chrono::DateTime::parse_from_rfc3339(value) {
-        return date
-            .with_timezone(&chrono::FixedOffset::east_opt(NPT_OFFSET_SECS).unwrap())
-            .format("%b %d %Y %I:%M:%S %p")
-            .to_string();
-    }
-    chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S")
-        .map(|date| date.format("%b %d %Y %I:%M:%S %p").to_string())
-        .unwrap_or_else(|_| clean(value).into_owned())
+    ncell_cli::text::format_kathmandu_timestamp(value)
 }
 
 fn balance_date(value: &str) -> String {
-    chrono::NaiveDateTime::parse_from_str(value, "%b %d %Y %H:%M:%S")
-        .map(|date| date.format("%b %d %Y %I:%M:%S %p").to_string())
-        .unwrap_or_else(|_| clean(value).into_owned())
+    ncell_cli::text::format_kathmandu_timestamp(value)
 }
 
 fn empty_allowance(item: &Value) -> bool {

@@ -423,7 +423,7 @@ fn cdr_record_extraction_and_formatting_cover_v2_and_v3_shapes() {
     assert_eq!(
         cdr_row(&v2_records[0]),
         vec![
-            "2026-12-13 20:27:00",
+            "2026-12-13 08:27 PM",
             "Outgoing calls",
             "9801112233",
             "13s",
@@ -451,7 +451,7 @@ fn cdr_record_extraction_and_formatting_cover_v2_and_v3_shapes() {
     assert_eq!(
         cdr_row(&v3_records[0]),
         vec![
-            "Dec 12, 2026 03:50",
+            "2026-12-12 03:50 AM",
             "Data",
             "Internet",
             "0.35 GB",
