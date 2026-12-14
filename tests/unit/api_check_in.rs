@@ -354,6 +354,21 @@ fn reads_bootstrap_balance_including_zero_and_grouped_numbers() {
         assert_eq!(token_balance(&document), Some(expected));
     }
     assert_eq!(token_balance(&Html::parse_document("")), None);
+
+    let mut server = mockito::Server::new();
+    let page = server
+        .mock("GET", "/index.php")
+        .with_body(
+            r#"<script>window.__INITIAL_STATE__ = {"csrfToken":"csrf","costs":{"spin":15,"scratch":"15","math":15,"runner":15},"stats":{"game_tokens":45},"challenges":[]};</script>"#,
+        )
+        .expect(1)
+        .create();
+    let game = GameSession::new(&format!("{}/index.php", server.url())).unwrap();
+    assert_eq!(game.game_cost("spin"), 15);
+    assert_eq!(game.game_cost("scratch"), 15);
+    assert_eq!(game.game_cost("math"), 15);
+    assert_eq!(game.runner_cost(), 15);
+    page.assert();
 }
 
 #[test]

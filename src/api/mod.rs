@@ -37,8 +37,8 @@ pub const LOYALTY_CLIENT_ID: &str = "3f557520-f864-04a5-819e-13bc236cd68d";
 /// Loyalty portal REST API origin.
 pub const LOYALTY_BASE_URL: &str = "https://loyalty.ncell.com.np";
 
-/// Tokens charged per game entry (spin, scratch and math all charge this).
-pub const GAME_TOKEN_COST: u64 = 25;
+/// Default tokens charged per game entry when bootstrap `costs` is absent.
+pub const GAME_TOKEN_COST: u64 = 15;
 
 /// How long category and game-session caches are trusted.
 pub const CATEGORY_TTL_SECS: u64 = 600;

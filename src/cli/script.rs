@@ -41,9 +41,9 @@ pub(super) enum ScriptCommand {
 }
 const EXAMPLE: &str = r#"# Daily check-in and link tasks
 ncell game check-in
-ncell game claim-task 1,2,3,4,5,6,7,8
+ncell game claim-task 1,2,3,4,5,6,7,8,28,29
 
-# Spend all tokens on Ncell Runner (highest XP per token: up to 500 XP / 20 tokens)
+# Spend all tokens on Ncell Runner (highest guaranteed XP per token: up to 300 XP / 15 tokens)
 ncell game runner --count all
 
 # Claim completed milestone tasks (e.g. Game Warrior +50 tokens, Weekly Gamer +200 XP, Streaks)

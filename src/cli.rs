@@ -8,7 +8,7 @@ use extra::{
     TransferCommand, UsageCommand,
 };
 use ncell_cli::{
-    api::{CATEGORY_TTL_SECS, Client, GAME_TOKEN_COST},
+    api::{CATEGORY_TTL_SECS, Client},
     auth::{AuthService, normalize_number},
     error::{Error, Result},
     session::{Account, FileStore, SessionStore},
@@ -510,11 +510,15 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
                         Count::All => 0,
                         Count::N(n) => n,
                     };
-                    let cost = if runner {
-                        game.runner_cost()
+                    let cost = game.game_cost(if runner {
+                        "runner"
+                    } else if math {
+                        "math"
+                    } else if scratch {
+                        "scratch"
                     } else {
-                        GAME_TOKEN_COST
-                    };
+                        "spin"
+                    });
                     let mut balance = game.tokens;
                     for index in 0u64.. {
                         if !all && index >= count {

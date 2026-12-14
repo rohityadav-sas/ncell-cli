@@ -25,7 +25,7 @@ struct LinkChallenge {
 struct BootstrapState {
     csrf: String,
     tokens: Option<u64>,
-    runner_cost: Option<u64>,
+    costs: HashMap<String, u64>,
     sign_key: String,
     attest: Option<AttestChallenge>,
     link_tasks: HashMap<u64, LinkChallenge>,
@@ -120,12 +120,12 @@ fn bootstrap(web: &Client, url: &str) -> Result<BootstrapState> {
         let tokens = state["stats"]["game_tokens"]
             .as_u64()
             .or_else(|| token_balance(&Html::parse_document(&html)));
-        let runner_cost = state["costs"]["runner"].as_u64();
+        let costs = parse_costs(&state["costs"]);
         let link_tasks = parse_link_tasks(&state);
         return Ok(BootstrapState {
             csrf,
             tokens,
-            runner_cost,
+            costs,
             sign_key,
             attest,
             link_tasks,
@@ -145,11 +145,26 @@ fn bootstrap(web: &Client, url: &str) -> Result<BootstrapState> {
     Ok(BootstrapState {
         csrf,
         tokens: token_balance(&document),
-        runner_cost: None,
+        costs: HashMap::new(),
         sign_key: String::new(),
         attest: None,
         link_tasks: HashMap::new(),
     })
+}
+
+fn parse_costs(value: &Value) -> HashMap<String, u64> {
+    let mut map = HashMap::new();
+    if let Some(obj) = value.as_object() {
+        for (key, val) in obj {
+            if let Some(cost) = val
+                .as_u64()
+                .or_else(|| val.as_str().and_then(|s| s.trim().parse().ok()))
+            {
+                map.insert(key.clone(), cost);
+            }
+        }
+    }
+    map
 }
 
 fn token_balance(document: &Html) -> Option<u64> {
@@ -177,7 +192,7 @@ pub struct GameSession {
     pub(super) web: Client,
     pub(super) csrf: String,
     pub tokens: Option<u64>,
-    pub(super) runner_cost: Option<u64>,
+    pub(super) costs: HashMap<String, u64>,
     pub(super) sign_key: RefCell<String>,
     pub(super) attest: RefCell<Option<AttestChallenge>>,
     pub(super) attest_endpoint: String,
@@ -185,9 +200,15 @@ pub struct GameSession {
 }
 
 impl GameSession {
+    pub fn game_cost(&self, key: &str) -> u64 {
+        self.costs.get(key).copied().unwrap_or(match key {
+            "runner" => super::game_runner::DEFAULT_RUNNER_COST,
+            _ => super::GAME_TOKEN_COST,
+        })
+    }
+
     pub fn runner_cost(&self) -> u64 {
-        self.runner_cost
-            .unwrap_or(super::game_runner::DEFAULT_RUNNER_COST)
+        self.game_cost("runner")
     }
 
     pub fn new(url: &str) -> Result<Self> {
@@ -204,7 +225,7 @@ impl GameSession {
             web,
             csrf: state.csrf,
             tokens: state.tokens,
-            runner_cost: state.runner_cost,
+            costs: state.costs,
             sign_key: RefCell::new(state.sign_key),
             attest: RefCell::new(state.attest),
             attest_endpoint: resolve_attest_endpoint(url),

@@ -25,7 +25,7 @@ const ITEM_EXTRA_LIFE: u8 = 2;
 const AIR_STATES: usize = 31;
 const BEAM_WIDTH: usize = 32;
 
-pub(crate) const DEFAULT_RUNNER_COST: u64 = 20;
+pub(crate) const DEFAULT_RUNNER_COST: u64 = 15;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Obstacle {
@@ -89,7 +89,7 @@ fn play(
         session.tokens = Some(tokens);
     }
     if let Some(cost) = start["cost"].as_u64() {
-        session.runner_cost = Some(cost);
+        session.costs.insert("runner".to_owned(), cost);
     }
 
     let round_token = start["round_token"]
