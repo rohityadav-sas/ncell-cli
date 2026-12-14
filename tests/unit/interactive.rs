@@ -514,6 +514,16 @@ fn transcript_wraps_long_output_and_preserves_ansi_without_clipping() {
     transcript.scroll_by(10, 40, 2);
     assert_eq!(transcript.scroll, wrapped_narrow.len() - 2);
 
+    // Streaming new output keeps an already scrolled-up viewport pinned instead of snapping back.
+    transcript.scroll = 2;
+    push_running_chunk(&mut transcript, "line a\nline b\n", 40, 2, 0, 0);
+    assert_eq!(transcript.scroll, 4);
+
+    // Auto-follow mode stays at scroll = 0 when new chunks arrive.
+    transcript.scroll = 0;
+    push_running_chunk(&mut transcript, "line c\n", 40, 2, 0, 0);
+    assert_eq!(transcript.scroll, 0);
+
     assert!(!update_installed(
         &[
             "Checking for updates...".into(),

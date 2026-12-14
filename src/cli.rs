@@ -637,7 +637,7 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
                                 |question| {
                                     // Auto-solve failed and there is no keyboard to ask:
                                     // fail here instead of hanging on stdin under cron or --json.
-                                    if !io::stdin().is_terminal() {
+                                    if !stdin_is_interactive() {
                                         return Err(Error::InvalidInput(
                                             "Math question needs a manual answer but stdin is not interactive",
                                         ));
@@ -1502,6 +1502,10 @@ fn plan_price(plan: &Value) -> String {
     format!("Rs. {amount}")
 }
 
+pub(crate) fn stdin_is_interactive() -> bool {
+    io::stdin().is_terminal() || std::env::var_os("NCELL_INTERACTIVE_STDIN").is_some()
+}
+
 pub(crate) fn prompt_line(prompt: &str) -> Result<String> {
     eprint!("{prompt}");
     io::stderr().flush().map_err(|_| Error::Prompt)?;
@@ -1513,7 +1517,9 @@ pub(crate) fn prompt_line(prompt: &str) -> Result<String> {
     {
         return Err(Error::Prompt);
     }
-    if std::env::var_os("NCELL_CAPTURED").is_some() {
+    if std::env::var_os("NCELL_CAPTURED").is_some()
+        && std::env::var_os("NCELL_INTERACTIVE_STDIN").is_none()
+    {
         eprintln!();
     }
     Ok(line)
@@ -1550,7 +1556,7 @@ pub(super) fn confirm_action(
 ) -> Result<()> {
     confirm_action_with(
         yes,
-        io::stdin().is_terminal(),
+        stdin_is_interactive(),
         || prompt_line(prompt),
         non_tty_err,
         cancel_err,
@@ -2106,7 +2112,9 @@ fn manual_math_answer(
         if input.read_line(&mut answer).map_err(|_| failed())? == 0 {
             return Err(failed());
         }
-        if std::env::var_os("NCELL_CAPTURED").is_some() {
+        if std::env::var_os("NCELL_CAPTURED").is_some()
+            && std::env::var_os("NCELL_INTERACTIVE_STDIN").is_none()
+        {
             let _ = writeln!(prompt);
         }
         if let Ok(answer) = answer.trim().parse::<f64>()

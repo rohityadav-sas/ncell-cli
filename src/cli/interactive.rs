@@ -221,11 +221,13 @@ impl TerminalGuard {
         Ok(guard)
     }
     fn resume(&mut self) -> io::Result<()> {
-        terminal::enable_raw_mode()?;
-        self.active = true;
-        execute!(io::stdout(), EnableBracketedPaste, Show)?;
-        if mouse_capture() {
-            execute!(io::stdout(), EnableMouseCapture)?;
+        if !self.active {
+            terminal::enable_raw_mode()?;
+            self.active = true;
+            execute!(io::stdout(), EnableBracketedPaste, Show)?;
+            if mouse_capture() {
+                execute!(io::stdout(), EnableMouseCapture)?;
+            }
         }
         Ok(())
     }
@@ -455,7 +457,6 @@ impl Transcript {
                 c => self.current.push(c),
             }
         }
-        self.scroll = 0;
         if self.lines.len() > 5000 {
             let extra = self.lines.len() - 5000;
             self.lines.drain(..extra);
@@ -473,11 +474,13 @@ impl Transcript {
         }
         all
     }
-    fn scroll_by(&mut self, delta: isize, columns: usize, height: usize) {
-        let wrapped = self.wrapped_lines(columns, false).len();
-        let total = wrapped + self.chrome.get();
-        let max = total.saturating_sub(height);
+    fn scroll_with_total(&mut self, delta: isize, total: usize, visible_height: usize) {
+        let max = total.saturating_sub(visible_height);
         self.scroll = self.scroll.saturating_add_signed(delta).min(max);
+    }
+    fn scroll_by(&mut self, delta: isize, columns: usize, height: usize) {
+        let total = self.wrapped_lines(columns, false).len() + self.chrome.get();
+        self.scroll_with_total(delta, total, height);
     }
 }
 
@@ -851,41 +854,206 @@ fn draw_output(transcript: &Transcript, reserved: usize, before_wrapped: usize) 
         write!(frame, "{text}")?;
         cursor = *used;
     }
-    queue!(
-        frame,
-        MoveTo(
-            cursor.min(columns.saturating_sub(1)) as u16,
-            shown.len().saturating_sub(1) as u16
-        ),
-        Show,
-        EndSynchronizedUpdate
-    )?;
+    if transcript.scroll == 0 {
+        queue!(
+            frame,
+            MoveTo(
+                cursor.min(columns.saturating_sub(1)) as u16,
+                shown.len().saturating_sub(1) as u16
+            ),
+            Show
+        )?;
+    }
+    queue!(frame, EndSynchronizedUpdate)?;
     let mut output = io::stdout().lock();
     output.write_all(&frame)?;
     output.flush()
 }
 
+fn push_running_chunk(
+    transcript: &mut Transcript,
+    chunk: &str,
+    columns: usize,
+    height: usize,
+    reserved: usize,
+    before_wrapped: usize,
+) {
+    let prev_len = if transcript.scroll > 0 {
+        transcript.wrapped_lines(columns, true).len()
+    } else {
+        0
+    };
+    transcript.push_str(chunk);
+    if transcript.scroll > 0 {
+        let new_len = transcript.wrapped_lines(columns, true).len();
+        let added = new_len.saturating_sub(before_wrapped);
+        let visible_height = output_view_height(height, reserved, added);
+        let delta = new_len.saturating_sub(prev_len) as isize;
+        transcript.scroll_with_total(delta, new_len, visible_height);
+    }
+}
+
+fn scroll_running_output(
+    transcript: &mut Transcript,
+    delta: isize,
+    reserved: usize,
+    before_wrapped: usize,
+) {
+    let (columns, height) = view_size();
+    let total = transcript.wrapped_lines(columns, true).len();
+    let visible_height = output_view_height(height, reserved, total.saturating_sub(before_wrapped));
+    transcript.scroll_with_total(delta, total, visible_height);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_running_event(
+    event: Event,
+    transcript: &mut Transcript,
+    reserved: usize,
+    before_wrapped: usize,
+    scroll_rate: &mut ScrollRate,
+    child: &mut std::process::Child,
+    stdin_pipe: &mut Option<std::process::ChildStdin>,
+    stdin_line: &mut String,
+) -> bool {
+    match event {
+        Event::Key(KeyEvent {
+            kind: KeyEventKind::Release,
+            ..
+        }) => false,
+        Event::Resize(..) => true,
+        Event::Key(key) if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) => {
+            let (_, height) = view_size();
+            let total = transcript.wrapped_lines(view_size().0, true).len();
+            let visible_height =
+                output_view_height(height, reserved, total.saturating_sub(before_wrapped));
+            let page = visible_height.saturating_sub(2).max(1) as isize;
+            let delta = if key.code == KeyCode::PageUp {
+                page
+            } else {
+                -page
+            };
+            transcript.scroll_with_total(delta, total, visible_height);
+            true
+        }
+        Event::Mouse(mouse) => match mouse.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let delta = if mouse.kind == MouseEventKind::ScrollUp {
+                    3
+                } else {
+                    -3
+                };
+                let applied = scroll_rate.grant(delta, Instant::now());
+                if applied != 0 {
+                    scroll_running_output(transcript, applied, reserved, before_wrapped);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        },
+        Event::Key(key) => {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            if ctrl && key.code == KeyCode::Char('c') {
+                let _ = child.kill();
+                stdin_pipe.take();
+                stdin_line.clear();
+                transcript.scroll = 0;
+                transcript.push_str("^C\n");
+                return true;
+            }
+            if ctrl && key.code == KeyCode::Char('d') && stdin_line.is_empty() {
+                stdin_pipe.take();
+                return false;
+            }
+            match key.code {
+                KeyCode::Enter => {
+                    transcript.scroll = 0;
+                    stdin_line.push('\n');
+                    if let Some(pipe) = stdin_pipe.as_mut() {
+                        let _ = pipe.write_all(stdin_line.as_bytes());
+                        let _ = pipe.flush();
+                    }
+                    stdin_line.clear();
+                    transcript.push_str("\n");
+                    true
+                }
+                KeyCode::Backspace => {
+                    transcript.scroll = 0;
+                    if let Some(ch) = stdin_line.pop()
+                        && transcript.current.ends_with(ch)
+                    {
+                        transcript.current.pop();
+                    }
+                    true
+                }
+                KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                    transcript.scroll = 0;
+                    stdin_line.push(ch);
+                    let mut buf = [0u8; 4];
+                    transcript.push_str(ch.encode_utf8(&mut buf));
+                    true
+                }
+                _ => false,
+            }
+        }
+        Event::Paste(text) => {
+            let clean: String = text
+                .chars()
+                .map(|ch| if ch.is_whitespace() { ' ' } else { ch })
+                .filter(|ch| !ncell_cli::text::is_unsafe_char(*ch))
+                .collect();
+            if clean.is_empty() {
+                false
+            } else {
+                transcript.scroll = 0;
+                stdin_line.push_str(&clean);
+                transcript.push_str(&clean);
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Run one command as a child process and stream its output into the transcript.
 /// Returns whether the child exited successfully, so the caller only discards
 /// cached data when state may actually have changed.
+#[allow(clippy::too_many_arguments)]
 fn run_captured(
     exe: &std::path::Path,
     words: &[String],
     transcript: &mut Transcript,
     reserved: usize,
     before_wrapped: usize,
+    scroll_rate: &mut ScrollRate,
+    interactive_stdin: bool,
 ) -> io::Result<bool> {
     let mut command = std::process::Command::new(exe);
     command
         .args(words)
-        .stdin(Stdio::inherit())
+        .stdin(if interactive_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        })
         .env("NCELL_CAPTURED", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if interactive_stdin {
+        command.env("NCELL_INTERACTIVE_STDIN", "1");
+    }
     if colors_enabled() {
         command.env("CLICOLOR_FORCE", "1");
     }
     let mut child = command.spawn()?;
+    let mut stdin_pipe = if interactive_stdin {
+        child.stdin.take()
+    } else {
+        None
+    };
+    let mut stdin_line = String::new();
     let (sender, receiver) = mpsc::channel();
     if let Some(pipe) = child.stdout.take() {
         pump(pipe, sender.clone());
@@ -896,9 +1064,61 @@ fn run_captured(
     drop(sender);
     draw_output(transcript, reserved, before_wrapped)?;
     loop {
-        match receiver.recv_timeout(Duration::from_millis(50)) {
+        let mut dirty = false;
+        let mut disconnected = false;
+        loop {
+            match receiver.try_recv() {
+                Ok(chunk) => {
+                    let (columns, height) = view_size();
+                    push_running_chunk(
+                        transcript,
+                        &chunk,
+                        columns,
+                        height,
+                        reserved,
+                        before_wrapped,
+                    );
+                    dirty = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if interactive_stdin {
+            while event::poll(Duration::ZERO)? {
+                let event = event::read()?;
+                dirty |= handle_running_event(
+                    event,
+                    transcript,
+                    reserved,
+                    before_wrapped,
+                    scroll_rate,
+                    &mut child,
+                    &mut stdin_pipe,
+                    &mut stdin_line,
+                );
+            }
+        }
+        if dirty {
+            draw_output(transcript, reserved, before_wrapped)?;
+        }
+        if disconnected {
+            break;
+        }
+        match receiver.recv_timeout(Duration::from_millis(12)) {
             Ok(chunk) => {
-                transcript.push_str(&chunk);
+                let (columns, height) = view_size();
+                push_running_chunk(
+                    transcript,
+                    &chunk,
+                    columns,
+                    height,
+                    reserved,
+                    before_wrapped,
+                );
                 draw_output(transcript, reserved, before_wrapped)?;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1883,7 +2103,16 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
                         ..
                     })
                 );
-                guard.pause().map_err(fail)?;
+                let external_editor = matches!(
+                    &args.command,
+                    Some(Command::Script {
+                        action: super::script::ScriptCommand::Edit { .. }
+                            | super::script::ScriptCommand::Create { .. }
+                    })
+                );
+                if external_editor {
+                    guard.pause().map_err(fail)?;
+                }
                 let scripted = matches!(&args.command, Some(Command::Script { .. }));
                 let is_update = args.update || matches!(&args.command, Some(Command::Update));
                 let before_lines = transcript.lines.len();
@@ -1893,6 +2122,8 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
                     &mut transcript,
                     reserved,
                     before_wrapped,
+                    &mut scroll_rate,
+                    !external_editor,
                 ) {
                     Err(error) => {
                         transcript.push_str(&format!("Error: {error}\n"));
@@ -1922,9 +2153,14 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
             // The Message case already continued above; treat a stray one as a notice.
             Err(ParseError::Message(message)) => editor.message = Some(message),
         }
+        let run_end_wrapped = transcript.wrapped_lines(view_size().0, true).len();
         transcript.push_str("\n");
         let after_wrapped = transcript.wrapped_lines(view_size().0, false).len();
         reserved = consume_reserved(reserved, after_wrapped.saturating_sub(before_wrapped));
+        if transcript.scroll > 0 {
+            let total_after = after_wrapped + 1 + reserved;
+            transcript.scroll += total_after.saturating_sub(run_end_wrapped);
+        }
         editor.submitted();
         // Do not interpret the Enter/keyup left by an OTP or external editor as a new command.
         while event::poll(Duration::ZERO).map_err(fail)? {
