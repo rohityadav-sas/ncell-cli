@@ -32,20 +32,14 @@ HOST = "sca.ncell.com.np"
 BASE_PATH = "/adl/et/telco/selfcare/ncell/api"
 REFRESH_PATH = f"{BASE_PATH}/v1.0/user/refresh/token"
 SUBSCRIBE_PATH = f"{BASE_PATH}/v1.0/billingmgt/product/subscribe"
-CATEGORY_PATH = f"{BASE_PATH}/v1.0/query/category"
-CATEGORY_PLANS_PATH = f"{BASE_PATH}/v1.0/product/category-plans"
-BEST_OFFERS_PATH = f"{BASE_PATH}/v1.0/campaignmgt/campaigns/query/v2"
 
 GIST_FILENAME = "ncell-session.enc"
 STATE_FILE = Path(".ncell-state/session.enc")
 
-DEFAULT_PLAN_ID = "1225"
-BUILTIN_PLANS = {
-    "1225": {
-        "subscriptionCode": "5021027",
-        "productName": "FREE 100MB_NcellApp",
-        "productPrice": "0.00",
-    }
+PLAN_1225 = {
+    "subscriptionCode": "5021027",
+    "productName": "FREE 100MB_NcellApp",
+    "productPrice": "0.00",
 }
 
 DEFAULT_TARGET_HHMM = "00:00"
@@ -357,91 +351,8 @@ def refresh_ncell_session(session: dict) -> dict:
     return session
 
 
-def resolve_plan_spec(account: dict, plan_id: str) -> dict[str, str]:
-    plan_id = plan_id.strip() or DEFAULT_PLAN_ID
-    if plan_id in BUILTIN_PLANS:
-        return BUILTIN_PLANS[plan_id]
-
-    msisdn = account["msisdn"]
-    token = account["access_token"]
-    now_utc = datetime.now(timezone.utc)
-
-    status, cats = ncell_post(
-        CATEGORY_PATH,
-        {"requestHeader": request_header(msisdn, "SHOP", now_utc), "roaming": False},
-        token=token,
-    )
-    if not (200 <= status < 300):
-        raise RuntimeError(f"Failed to query plan categories (HTTP {status})")
-
-    for cat in cats.get("categoryList") or []:
-        if cat.get("name") not in {"GSM_DATA", "GSM_VOICE", "GSM_SMS"}:
-            continue
-        cat_id = cat.get("id")
-        if cat_id is None:
-            continue
-        _, res = ncell_post(
-            CATEGORY_PLANS_PATH,
-            {
-                "languageCode": "1",
-                "keyword": "",
-                "pageableDto": {"pageNumber": 0, "pageSize": 100},
-                "sortby": {"name": "price", "isDescending": False},
-                "categoryId": cat_id,
-                "msisdn": msisdn,
-                "requestHeader": request_header(msisdn, "SHOP", datetime.now(timezone.utc)),
-            },
-            token=token,
-        )
-        for pkg in res.get("availablePackages") or []:
-            if str(pkg.get("id", "")).strip() == plan_id:
-                sub_code = ((pkg.get("techInfo") or {}).get("subscriptionCode") or "").strip()
-                name = (pkg.get("ncellName") or "").strip()
-                price = str(((pkg.get("productOfferingPrice") or {}).get("price") or "")).strip()
-                if sub_code and name and price:
-                    return {
-                        "subscriptionCode": sub_code,
-                        "productName": name,
-                        "productPrice": price,
-                    }
-
-    _, best = ncell_post(
-        BEST_OFFERS_PATH,
-        {
-            "queryCampingDto": {
-                "campaignStatus": "",
-                "campaignType": "NA",
-                "channel": "sca",
-                "msisdn": msisdn,
-                "sortCriteria": "price",
-                "isDescending": False,
-            },
-            "requestHeader": request_header(msisdn, "CAMPAIGN", datetime.now(timezone.utc)),
-        },
-        token=token,
-    )
-    for camp in best.get("subscriberEligibleCampaigns") or []:
-        if str(camp.get("offerId", "")).strip() == plan_id:
-            params = (camp.get("actions") or {}).get("params") or []
-            sub_code = next(
-                (p.get("value") for p in params if p.get("name") == "optin_store_r_id"),
-                camp.get("subscriptionCode") or "",
-            )
-            name = (camp.get("offerName") or camp.get("campaignName") or "").strip()
-            price_val = camp.get("price")
-            price = f"{float(price_val):.2f}" if isinstance(price_val, (int, float)) else str(price_val or "")
-            if sub_code and name and price:
-                return {
-                    "subscriptionCode": str(sub_code),
-                    "productName": name,
-                    "productPrice": price,
-                }
-
-    raise RuntimeError(f"Plan ID {plan_id} not found in Ncell catalog")
-
-
 def build_subscribe_payload(
-    account: dict, target_npt: datetime, plan: dict[str, str]
+    account: dict, target_npt: datetime
 ) -> tuple[bytes, dict[str, str]]:
     msisdn = account["msisdn"]
     device_id = account["device_id"]
@@ -459,10 +370,10 @@ def build_subscribe_payload(
             "productSubscriptionSummaryRequest": {
                 "deviceId": device_id,
                 "msisdn": msisdn,
-                "subscriptionCode": plan["subscriptionCode"],
-                "productName": plan["productName"],
-                "productPrice": plan["productPrice"],
-                "ncellProductName": plan["productName"],
+                "subscriptionCode": PLAN_1225["subscriptionCode"],
+                "productName": PLAN_1225["productName"],
+                "productPrice": PLAN_1225["productPrice"],
+                "ncellProductName": PLAN_1225["productName"],
                 "medium": "APP",
                 "linkId": "0000000000000000",
                 "termCode": 0,
@@ -572,7 +483,6 @@ def main() -> int:
             "or set NCELL_GIST_ID + NCELL_GIST_TOKEN + NCELL_SESSION_KEY."
         )
 
-    plan_id = os.environ.get("NCELL_PLAN_ID", "").strip() or DEFAULT_PLAN_ID
     target_hhmm = os.environ.get("NCELL_TARGET_TIME", "").strip() or DEFAULT_TARGET_HHMM
     immediate = os.environ.get("IMMEDIATE", "false").lower() == "true"
     dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
@@ -589,7 +499,7 @@ def main() -> int:
 
     mode = "gist" if use_gist else "encrypted-cache"
     log(
-        f"Runner started (mode={mode}, plan={plan_id}, immediate={immediate}, dry_run={dry_run}, "
+        f"Runner started (mode={mode}, plan=1225, immediate={immediate}, dry_run={dry_run}, "
         f"target={target_npt.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]} +05:45)."
     )
 
@@ -635,8 +545,7 @@ def main() -> int:
             log(f"Target <15s away; deferring encrypted save ({mode}) until after dispatch.")
 
     try:
-        plan = resolve_plan_spec(acc, plan_id)
-        body, headers = build_subscribe_payload(acc, target_npt, plan)
+        body, headers = build_subscribe_payload(acc, target_npt)
 
         cal_time = target_ts - 6.0
         if time.time() < cal_time:
@@ -677,7 +586,7 @@ def main() -> int:
             attempt_body, attempt_headers = (
                 (body, headers)
                 if attempt == 1
-                else build_subscribe_payload(acc, datetime.now(NPT), plan)
+                else build_subscribe_payload(acc, datetime.now(NPT))
             )
             sent_wall = time.time()
             t_send = time.monotonic()

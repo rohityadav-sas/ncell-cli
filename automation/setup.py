@@ -273,7 +273,7 @@ def resolve_target_repo(explicit: str | None, gh_user: str) -> str:
     raise RuntimeError(
         f"Fork not found at https://github.com/{fork_name}. "
         f"Fork https://github.com/{UPSTREAM_REPO} first, enable Workflows on your fork's Actions tab, "
-        "then re-run `python3 automation/setup.py` (or pass `--repo owner/name`)."
+        "then re-run `python automation/setup.py` (or pass `--repo owner/name`)."
     )
 
 
@@ -288,7 +288,7 @@ def enable_actions(repo: str) -> None:
     )
 
 
-def dispatch_and_watch_dry_run(repo: str, plan_id: str) -> None:
+def dispatch_and_watch_dry_run(repo: str) -> None:
     print("→ Running immediate dry-run verification on GitHub Actions...")
     cmd = [
         "gh",
@@ -301,8 +301,6 @@ def dispatch_and_watch_dry_run(repo: str, plan_id: str) -> None:
         "immediate=true",
         "-f",
         "dry_run=true",
-        "-f",
-        f"plan_id={plan_id}",
     ]
     res = run_text(cmd, check=False)
     if res.returncode != 0:
@@ -400,7 +398,6 @@ def main() -> int:
         description="Near-zero-config setup for GitHub Actions midnight Ncell subscribe."
     )
     parser.add_argument("--repo", help="GitHub repo (owner/name); defaults to cloned fork or <user>/ncell-cli")
-    parser.add_argument("--plan", default="1225", help="Plan ID to subscribe (default: 1225)")
     parser.add_argument("--number", help="Ncell number for fresh cloud OTP login")
     parser.add_argument("--pat", help="Fine-grained GitHub PAT for crafting the cron-job.org cURL command")
     parser.add_argument("--session", type=Path, help="Explicit local session.json path to upload")
@@ -443,15 +440,10 @@ def main() -> int:
         run_text(["gh", "secret", "set", "NCELL_SESSION", "--repo", repo], stdin_data=compact_session)
         print(f"✓ Saved encrypted-ready secret NCELL_SESSION on {repo} (account {msisdn})")
 
-        plan_id = args.plan.strip() or "1225"
-        if plan_id != "1225":
-            run_text(["gh", "variable", "set", "NCELL_PLAN_ID", "--repo", repo, "--body", plan_id])
-            print(f"✓ Set variable NCELL_PLAN_ID={plan_id} on {repo}")
-
         print("\n=== Step 3/4: Verify Workflow ===")
         enable_actions(repo)
         if not args.skip_test:
-            dispatch_and_watch_dry_run(repo, plan_id)
+            dispatch_and_watch_dry_run(repo)
         else:
             print("  Skipped live dry-run test (--skip-test).")
 

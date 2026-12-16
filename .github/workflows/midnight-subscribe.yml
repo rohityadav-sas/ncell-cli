@@ -3,11 +3,6 @@ name: Midnight subscribe (manual / webhook dispatch)
 on:
   workflow_dispatch:
     inputs:
-      plan_id:
-        description: Plan ID to subscribe (default 1225 = FREE 100MB Data)
-        required: false
-        type: string
-        default: ''
       target_time:
         description: Kathmandu HH:MM or HH:MM:SS override (default 00:00)
         required: false
@@ -40,7 +35,6 @@ jobs:
       NCELL_GIST_ID: ${{ secrets.NCELL_GIST_ID }}
       NCELL_GIST_TOKEN: ${{ secrets.NCELL_GIST_TOKEN }}
       NCELL_SESSION_KEY: ${{ secrets.NCELL_SESSION_KEY }}
-      NCELL_PLAN_ID: ${{ inputs.plan_id || vars.NCELL_PLAN_ID || '1225' }}
       NCELL_TARGET_TIME: ${{ inputs.target_time || vars.NCELL_TARGET_TIME || '00:00' }}
       IMMEDIATE: ${{ inputs.immediate }}
       DRY_RUN: ${{ inputs.dry_run }}

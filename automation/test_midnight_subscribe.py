@@ -62,8 +62,16 @@ class MidnightSubscribeTests(unittest.TestCase):
             self.assertEqual(reset["accounts"][0]["refresh_token"], "r_new")
 
     def test_builtin_plan_and_safe_response_summary(self):
-        spec = ms.resolve_plan_spec({"msisdn": "98", "access_token": "tok"}, "1225")
-        self.assertEqual(spec["subscriptionCode"], "5021027")
+        body, headers = ms.build_subscribe_payload(
+            {"msisdn": "98", "device_id": "dev-1", "access_token": "tok"},
+            ms.datetime(2026, 12, 17, 0, 0, 1, tzinfo=ms.NPT),
+        )
+        parsed = json.loads(body.decode("utf-8"))
+        req = parsed["productSubscriptionSummaryRequest"]
+        self.assertEqual(req["subscriptionCode"], "5021027")
+        self.assertEqual(req["productName"], "FREE 100MB_NcellApp")
+        self.assertEqual(req["productPrice"], "0.00")
+        self.assertEqual(headers["Authorization"], "Bearer tok")
         raw = json.dumps(
             {
                 "responseHeader": {

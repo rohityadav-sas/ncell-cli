@@ -1,10 +1,10 @@
 # Midnight Subscribe Automation
 
-Auto-subscribe to Ncell plan `1225` (or any custom `--plan <ID>`) at **`00:00:01` Kathmandu time (`+05:45`)** using GitHub Actions + `cron-job.org`.
+Auto-subscribe to Ncell plan `1225` (`FREE 100MB_NcellApp`) at **`00:00:01` Kathmandu time (`+05:45`)** using GitHub Actions + `cron-job.org`.
 
 ## Setup
 
-**Requirements:** Python 3 and [`gh` CLI](https://cli.github.com/).
+**Requirements:** Python 3 and [`gh` CLI](https://cli.github.com/) (used so `setup.py` can encrypt and upload your `NCELL_SESSION` secret to GitHub Actions without third-party Python packages).
 
 ### 1. Fork the repository
 Fork [`rohityadav-sas/ncell-cli`](https://github.com/rohityadav-sas/ncell-cli) on GitHub, then open your fork's **Actions** tab and click **I understand my workflows, go ahead and enable them**.
@@ -14,9 +14,9 @@ Clone your fork and run the setup script with Python:
 ```sh
 git clone https://github.com/<YOUR_USERNAME>/ncell-cli
 cd ncell-cli
-python3 automation/setup.py
+python automation/setup.py
 ```
-*(Pass `--plan <ID>` to pick a plan other than `1225`.)*
+*(On macOS/Linux, use `python3 automation/setup.py` if `python` is not available.)*
 
 ### 3. Follow the guided prompts to finish
 `setup.py` handles everything interactively and tells you each next click:
