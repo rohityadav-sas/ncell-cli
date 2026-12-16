@@ -23,7 +23,7 @@ use ncell_cli::{
 };
 use std::{
     borrow::Cow,
-    cell::Cell,
+    cell::{Cell, RefCell},
     io::{self, IsTerminal, Write},
     process::Stdio,
     sync::{Arc, mpsc},
@@ -439,6 +439,9 @@ struct Transcript {
     scroll: usize,
     // Lines below the transcript (prompt plus dropdown), set by `draw`.
     chrome: Cell<usize>,
+    cache_columns: Cell<usize>,
+    cache_len: Cell<usize>,
+    cache_committed: RefCell<Vec<(String, usize)>>,
 }
 impl Transcript {
     fn push_str(&mut self, text: &str) {
@@ -460,26 +463,80 @@ impl Transcript {
         if self.lines.len() > 5000 {
             let extra = self.lines.len() - 5000;
             self.lines.drain(..extra);
+            self.cache_len.set(0);
+            self.cache_committed.borrow_mut().clear();
         }
     }
-    fn wrapped_lines(&self, columns: usize, running: bool) -> Vec<(String, usize)> {
-        let mut all = Vec::new();
-        for line in &self.lines {
-            let linked = link_urls(line);
-            all.extend(wrap_ansi(&linked, columns));
+    fn sync_cache(&self, columns: usize) {
+        if self.cache_columns.get() != columns {
+            self.cache_columns.set(columns);
+            self.cache_len.set(0);
+            self.cache_committed.borrow_mut().clear();
         }
+        let done = self.cache_len.get();
+        if done < self.lines.len() {
+            let mut cache = self.cache_committed.borrow_mut();
+            for line in &self.lines[done..] {
+                let linked = link_urls(line);
+                cache.extend(wrap_ansi(&linked, columns));
+            }
+            self.cache_len.set(self.lines.len());
+        }
+    }
+    fn current_wrapped(&self, columns: usize, running: bool) -> Vec<(String, usize)> {
         if running || !self.current.is_empty() {
             let linked = link_urls(&self.current);
-            all.extend(wrap_ansi(&linked, columns));
+            wrap_ansi(&linked, columns)
+        } else {
+            Vec::new()
         }
-        all
     }
-    fn scroll_with_total(&mut self, delta: isize, total: usize, visible_height: usize) {
+    fn wrapped_len(&self, columns: usize, running: bool) -> usize {
+        self.sync_cache(columns);
+        let committed = self.cache_committed.borrow().len();
+        committed + self.current_wrapped(columns, running).len()
+    }
+    fn copy_range(
+        &self,
+        columns: usize,
+        running: bool,
+        start: usize,
+        end: usize,
+    ) -> Vec<(String, usize)> {
+        if start >= end {
+            return Vec::new();
+        }
+        self.sync_cache(columns);
+        let cache = self.cache_committed.borrow();
+        let committed_len = cache.len();
+        let mut out = Vec::with_capacity(end - start);
+        if start < committed_len {
+            let c_end = end.min(committed_len);
+            out.extend_from_slice(&cache[start..c_end]);
+        }
+        drop(cache);
+        if end > committed_len {
+            let cur = self.current_wrapped(columns, running);
+            let cur_start = start.saturating_sub(committed_len).min(cur.len());
+            let cur_end = end.saturating_sub(committed_len).min(cur.len());
+            out.extend_from_slice(&cur[cur_start..cur_end]);
+        }
+        out
+    }
+    #[cfg(test)]
+    fn wrapped_lines(&self, columns: usize, running: bool) -> Vec<(String, usize)> {
+        self.copy_range(columns, running, 0, self.wrapped_len(columns, running))
+    }
+    fn scroll_with_total(&mut self, delta: isize, total: usize, visible_height: usize) -> bool {
         let max = total.saturating_sub(visible_height);
-        self.scroll = self.scroll.saturating_add_signed(delta).min(max);
+        let next = self.scroll.saturating_add_signed(delta).min(max);
+        let changed = next != self.scroll;
+        self.scroll = next;
+        changed
     }
+    #[cfg(test)]
     fn scroll_by(&mut self, delta: isize, columns: usize, height: usize) {
-        let total = self.wrapped_lines(columns, false).len() + self.chrome.get();
+        let total = self.wrapped_len(columns, false) + self.chrome.get();
         self.scroll_with_total(delta, total, height);
     }
 }
@@ -512,6 +569,89 @@ impl ScrollRate {
         let applied = delta.clamp(-room, room);
         self.used += applied.abs();
         applied
+    }
+}
+
+/// Smooths discrete wheel and PageUp/PageDown deltas into eased row-by-row steps.
+#[derive(Default)]
+struct SmoothScroll {
+    rate: ScrollRate,
+    pending: isize,
+    last_step: Option<Instant>,
+}
+impl SmoothScroll {
+    const FRAME: Duration = Duration::from_millis(12);
+
+    fn stop(&mut self) {
+        self.pending = 0;
+        self.last_step = None;
+    }
+
+    fn reset(&mut self) {
+        self.stop();
+        self.rate = ScrollRate::default();
+    }
+
+    fn is_active(&self) -> bool {
+        self.pending != 0
+    }
+
+    fn next_wait(&self, now: Instant) -> Duration {
+        if self.pending == 0 {
+            Duration::from_millis(100)
+        } else if let Some(last) = self.last_step {
+            Self::FRAME.saturating_sub(now.duration_since(last))
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    fn push_delta(&mut self, delta: isize, cap: isize) {
+        if delta == 0 {
+            return;
+        }
+        if self.pending != 0 && self.pending.signum() != delta.signum() {
+            self.pending = 0;
+        }
+        self.pending = (self.pending + delta).clamp(-cap, cap);
+    }
+
+    fn queue_wheel(&mut self, delta: isize, now: Instant) {
+        let granted = self.rate.grant(delta, now);
+        self.push_delta(granted, 60);
+    }
+
+    fn queue_page(&mut self, delta: isize) {
+        self.push_delta(delta, 200);
+    }
+
+    fn step_size(pending: isize) -> isize {
+        let abs = pending.abs();
+        let mag = if abs <= 8 {
+            1
+        } else if abs <= 20 {
+            2
+        } else {
+            (abs / 6).max(3)
+        };
+        mag * pending.signum()
+    }
+
+    fn advance(&mut self, now: Instant) -> isize {
+        if self.pending == 0 {
+            self.last_step = None;
+            return 0;
+        }
+        if self
+            .last_step
+            .is_some_and(|last| now.duration_since(last) < Self::FRAME)
+        {
+            return 0;
+        }
+        let step = Self::step_size(self.pending);
+        self.pending -= step;
+        self.last_step = if self.pending == 0 { None } else { Some(now) };
+        step
     }
 }
 
@@ -831,28 +971,31 @@ fn output_view_height(height: usize, reserved: usize, added_lines: usize) -> usi
 /// Paint only the transcript (used while a command is running).
 fn draw_output(transcript: &Transcript, reserved: usize, before_wrapped: usize) -> io::Result<()> {
     let (columns, height) = view_size();
-    let all = transcript.wrapped_lines(columns, true);
-    let added = all.len().saturating_sub(before_wrapped);
+    let all_len = transcript.wrapped_len(columns, true);
+    let added = all_len.saturating_sub(before_wrapped);
     let visible_height = output_view_height(height, reserved, added);
-    let end = all.len().saturating_sub(
+    let end = all_len.saturating_sub(
         transcript
             .scroll
-            .min(all.len().saturating_sub(visible_height)),
+            .min(all_len.saturating_sub(visible_height)),
     );
-    let shown = &all[end.saturating_sub(visible_height)..end];
+    let start = end.saturating_sub(visible_height);
+    let shown = transcript.copy_range(columns, true, start, end);
     let mut frame: Vec<u8> = Vec::with_capacity(4096);
-    queue!(
-        frame,
-        BeginSynchronizedUpdate,
-        Hide,
-        MoveTo(0, 0),
-        Clear(ClearType::All)
-    )?;
+    queue!(frame, BeginSynchronizedUpdate, Hide)?;
     let mut cursor = 0;
     for (row, (text, used)) in shown.iter().enumerate() {
         queue!(frame, MoveTo(0, row as u16))?;
         write!(frame, "{text}")?;
+        queue!(frame, Clear(ClearType::UntilNewLine))?;
         cursor = *used;
+    }
+    if shown.len() < height {
+        queue!(
+            frame,
+            MoveTo(0, shown.len() as u16),
+            Clear(ClearType::FromCursorDown)
+        )?;
     }
     if transcript.scroll == 0 {
         queue!(
@@ -879,13 +1022,13 @@ fn push_running_chunk(
     before_wrapped: usize,
 ) {
     let prev_len = if transcript.scroll > 0 {
-        transcript.wrapped_lines(columns, true).len()
+        transcript.wrapped_len(columns, true)
     } else {
         0
     };
     transcript.push_str(chunk);
     if transcript.scroll > 0 {
-        let new_len = transcript.wrapped_lines(columns, true).len();
+        let new_len = transcript.wrapped_len(columns, true);
         let added = new_len.saturating_sub(before_wrapped);
         let visible_height = output_view_height(height, reserved, added);
         let delta = new_len.saturating_sub(prev_len) as isize;
@@ -893,16 +1036,43 @@ fn push_running_chunk(
     }
 }
 
-fn scroll_running_output(
+fn step_running_scroll(
     transcript: &mut Transcript,
-    delta: isize,
+    smooth: &mut SmoothScroll,
     reserved: usize,
     before_wrapped: usize,
-) {
+    now: Instant,
+) -> bool {
+    let step = smooth.advance(now);
+    if step == 0 {
+        return false;
+    }
     let (columns, height) = view_size();
-    let total = transcript.wrapped_lines(columns, true).len();
+    let total = transcript.wrapped_len(columns, true);
     let visible_height = output_view_height(height, reserved, total.saturating_sub(before_wrapped));
-    transcript.scroll_with_total(delta, total, visible_height);
+    let changed = transcript.scroll_with_total(step, total, visible_height);
+    if !changed {
+        smooth.stop();
+    }
+    changed
+}
+
+fn step_prompt_scroll(
+    transcript: &mut Transcript,
+    smooth: &mut SmoothScroll,
+    now: Instant,
+) -> bool {
+    let step = smooth.advance(now);
+    if step == 0 {
+        return false;
+    }
+    let (columns, height) = view_size();
+    let total = transcript.wrapped_len(columns, false) + transcript.chrome.get();
+    let changed = transcript.scroll_with_total(step, total, height);
+    if !changed {
+        smooth.stop();
+    }
+    changed
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -911,7 +1081,7 @@ fn handle_running_event(
     transcript: &mut Transcript,
     reserved: usize,
     before_wrapped: usize,
-    scroll_rate: &mut ScrollRate,
+    smooth: &mut SmoothScroll,
     child: &mut std::process::Child,
     stdin_pipe: &mut Option<std::process::ChildStdin>,
     stdin_line: &mut String,
@@ -923,8 +1093,8 @@ fn handle_running_event(
         }) => false,
         Event::Resize(..) => true,
         Event::Key(key) if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) => {
-            let (_, height) = view_size();
-            let total = transcript.wrapped_lines(view_size().0, true).len();
+            let (columns, height) = view_size();
+            let total = transcript.wrapped_len(columns, true);
             let visible_height =
                 output_view_height(height, reserved, total.saturating_sub(before_wrapped));
             let page = visible_height.saturating_sub(2).max(1) as isize;
@@ -933,8 +1103,8 @@ fn handle_running_event(
             } else {
                 -page
             };
-            transcript.scroll_with_total(delta, total, visible_height);
-            true
+            smooth.queue_page(delta);
+            false
         }
         Event::Mouse(mouse) => match mouse.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
@@ -943,13 +1113,8 @@ fn handle_running_event(
                 } else {
                     -3
                 };
-                let applied = scroll_rate.grant(delta, Instant::now());
-                if applied != 0 {
-                    scroll_running_output(transcript, applied, reserved, before_wrapped);
-                    true
-                } else {
-                    false
-                }
+                smooth.queue_wheel(delta, Instant::now());
+                false
             }
             _ => false,
         },
@@ -959,6 +1124,7 @@ fn handle_running_event(
                 let _ = child.kill();
                 stdin_pipe.take();
                 stdin_line.clear();
+                smooth.reset();
                 transcript.scroll = 0;
                 transcript.push_str("^C\n");
                 return true;
@@ -969,6 +1135,7 @@ fn handle_running_event(
             }
             match key.code {
                 KeyCode::Enter => {
+                    smooth.reset();
                     transcript.scroll = 0;
                     stdin_line.push('\n');
                     if let Some(pipe) = stdin_pipe.as_mut() {
@@ -980,6 +1147,7 @@ fn handle_running_event(
                     true
                 }
                 KeyCode::Backspace => {
+                    smooth.reset();
                     transcript.scroll = 0;
                     if let Some(ch) = stdin_line.pop()
                         && transcript.current.ends_with(ch)
@@ -989,6 +1157,7 @@ fn handle_running_event(
                     true
                 }
                 KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                    smooth.reset();
                     transcript.scroll = 0;
                     stdin_line.push(ch);
                     let mut buf = [0u8; 4];
@@ -1007,6 +1176,7 @@ fn handle_running_event(
             if clean.is_empty() {
                 false
             } else {
+                smooth.reset();
                 transcript.scroll = 0;
                 stdin_line.push_str(&clean);
                 transcript.push_str(&clean);
@@ -1027,7 +1197,7 @@ fn run_captured(
     transcript: &mut Transcript,
     reserved: usize,
     before_wrapped: usize,
-    scroll_rate: &mut ScrollRate,
+    smooth: &mut SmoothScroll,
     interactive_stdin: bool,
 ) -> io::Result<bool> {
     let mut command = std::process::Command::new(exe);
@@ -1063,8 +1233,8 @@ fn run_captured(
     }
     drop(sender);
     draw_output(transcript, reserved, before_wrapped)?;
+    let mut dirty = false;
     loop {
-        let mut dirty = false;
         let mut disconnected = false;
         loop {
             match receiver.try_recv() {
@@ -1095,20 +1265,30 @@ fn run_captured(
                     transcript,
                     reserved,
                     before_wrapped,
-                    scroll_rate,
+                    smooth,
                     &mut child,
                     &mut stdin_pipe,
                     &mut stdin_line,
                 );
             }
+            dirty |=
+                step_running_scroll(transcript, smooth, reserved, before_wrapped, Instant::now());
         }
         if dirty {
             draw_output(transcript, reserved, before_wrapped)?;
+            dirty = false;
         }
         if disconnected {
             break;
         }
-        match receiver.recv_timeout(Duration::from_millis(12)) {
+        let wait = if interactive_stdin && smooth.is_active() {
+            smooth
+                .next_wait(Instant::now())
+                .min(Duration::from_millis(12))
+        } else {
+            Duration::from_millis(12)
+        };
+        match receiver.recv_timeout(wait) {
             Ok(chunk) => {
                 let (columns, height) = view_size();
                 push_running_chunk(
@@ -1119,7 +1299,7 @@ fn run_captured(
                     reserved,
                     before_wrapped,
                 );
-                draw_output(transcript, reserved, before_wrapped)?;
+                dirty = true;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1818,30 +1998,49 @@ fn draw(
         }
     );
     // Transcript, prompt and dropdown form one scrollable column of lines.
-    let mut content: Vec<String> = transcript
-        .wrapped_lines(columns, false)
+    let transcript_len = transcript.wrapped_len(columns, false);
+    let prompt_index = transcript_len;
+    let chrome_len = 1 + rows.len();
+    let total = transcript_len + chrome_len;
+    transcript.chrome.set(chrome_len);
+    let end = total - transcript.scroll.min(total.saturating_sub(height));
+    let start = end.saturating_sub(height);
+    let mut visible: Vec<String> = transcript
+        .copy_range(
+            columns,
+            false,
+            start.min(transcript_len),
+            end.min(transcript_len),
+        )
         .into_iter()
         .map(|(line, _)| line)
         .collect();
-    let prompt_index = content.len();
-    content.push(prompt_line);
-    content.extend(rows);
-    let total = content.len();
-    transcript.chrome.set(total - prompt_index);
-    let end = total - transcript.scroll.min(total.saturating_sub(height));
-    let start = end.saturating_sub(height);
+    if (start..end).contains(&prompt_index) {
+        visible.push(prompt_line);
+    }
+    let rows_start = start.saturating_sub(prompt_index + 1);
+    let rows_end = end.saturating_sub(prompt_index + 1).min(rows.len());
+    if rows_start < rows_end {
+        visible.extend(
+            rows.into_iter()
+                .skip(rows_start)
+                .take(rows_end - rows_start),
+        );
+    }
 
     let mut frame: Vec<u8> = Vec::with_capacity(4096);
-    queue!(
-        frame,
-        BeginSynchronizedUpdate,
-        Hide,
-        MoveTo(0, 0),
-        Clear(ClearType::All)
-    )?;
-    for (row, line) in content[start..end].iter().enumerate() {
+    queue!(frame, BeginSynchronizedUpdate, Hide)?;
+    for (row, line) in visible.iter().enumerate() {
         queue!(frame, MoveTo(0, row as u16))?;
         write!(frame, "{line}")?;
+        queue!(frame, Clear(ClearType::UntilNewLine))?;
+    }
+    if visible.len() < height {
+        queue!(
+            frame,
+            MoveTo(0, visible.len() as u16),
+            Clear(ClearType::FromCursorDown)
+        )?;
     }
     // Show the cursor only while the prompt is on screen.
     if (start..end).contains(&prompt_index) {
@@ -1952,7 +2151,7 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
     let mut packs = CategoryCache::default();
     let mut reserved = 0usize;
     let mut dirty = true;
-    let mut scroll_rate = ScrollRate::default();
+    let mut smooth_scroll = SmoothScroll::default();
     loop {
         dirty |= categories.poll();
         dirty |= packs.poll();
@@ -1968,6 +2167,7 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
         if completion.needs_categories {
             dirty |= categories.load(runtime, false);
         }
+        dirty |= step_prompt_scroll(&mut transcript, &mut smooth_scroll, Instant::now());
         if dirty {
             draw(
                 &editor,
@@ -1983,80 +2183,87 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
             .map_err(fail)?;
             dirty = false;
         }
-        if !event::poll(Duration::from_millis(100)).map_err(fail)? {
+        let wait = smooth_scroll.next_wait(Instant::now());
+        if !event::poll(wait).map_err(fail)? {
             continue;
         }
-        let event = event::read().map_err(fail)?;
-        if matches!(
-            event,
-            Event::Key(KeyEvent {
-                kind: KeyEventKind::Release,
-                ..
-            })
-        ) {
-            continue;
-        }
-        if let Event::Mouse(mouse) = &event
-            && !matches!(
-                mouse.kind,
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-            )
-        {
-            continue;
-        }
-        dirty = true;
-        let action = match event {
-            Event::Key(key) if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) => {
-                let (cols, height) = view_size();
-                let page = height.saturating_sub(2).max(1) as isize;
-                transcript.scroll_by(
-                    if key.code == KeyCode::PageUp {
+        let mut action = Action::Continue;
+        while event::poll(Duration::ZERO).map_err(fail)? {
+            let event = event::read().map_err(fail)?;
+            if matches!(
+                event,
+                Event::Key(KeyEvent {
+                    kind: KeyEventKind::Release,
+                    ..
+                })
+            ) {
+                continue;
+            }
+            if let Event::Mouse(mouse) = &event
+                && !matches!(
+                    mouse.kind,
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                )
+            {
+                continue;
+            }
+            action = match event {
+                Event::Key(key) if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) => {
+                    let (_, height) = view_size();
+                    let page = height.saturating_sub(2).max(1) as isize;
+                    smooth_scroll.queue_page(if key.code == KeyCode::PageUp {
                         page
                     } else {
                         -page
-                    },
-                    cols,
-                    height,
-                );
-                Action::Continue
-            }
-            Event::Mouse(mouse) => {
-                let delta = if mouse.kind == MouseEventKind::ScrollUp {
-                    3
-                } else {
-                    -3
-                };
-                let applied = scroll_rate.grant(delta, Instant::now());
-                if applied != 0 {
-                    let (cols, height) = view_size();
-                    transcript.scroll_by(applied, cols, height);
-                } else {
-                    // Fully rate-limited: nothing changed, skip the repaint.
-                    dirty = false;
+                    });
+                    Action::Continue
                 }
-                Action::Continue
-            }
-            Event::Key(key) => {
-                transcript.scroll = 0;
-                if categories.error.is_some() && suggestion_shortcut(key) {
-                    categories.invalidate();
+                Event::Mouse(mouse) => {
+                    let delta = if mouse.kind == MouseEventKind::ScrollUp {
+                        3
+                    } else {
+                        -3
+                    };
+                    smooth_scroll.queue_wheel(delta, Instant::now());
+                    Action::Continue
                 }
-                if packs.error.is_some() && suggestion_shortcut(key) {
-                    packs.invalidate();
+                Event::Key(key) => {
+                    smooth_scroll.reset();
+                    transcript.scroll = 0;
+                    dirty = true;
+                    if categories.error.is_some() && suggestion_shortcut(key) {
+                        categories.invalidate();
+                    }
+                    if packs.error.is_some() && suggestion_shortcut(key) {
+                        packs.invalidate();
+                    }
+                    editor.key(key, &completion)
                 }
-                editor.key(key, &completion)
+                Event::Paste(text) => {
+                    smooth_scroll.reset();
+                    transcript.scroll = 0;
+                    dirty = true;
+                    let text = text
+                        .chars()
+                        .map(|ch| if ch.is_whitespace() { ' ' } else { ch })
+                        .filter(|ch| !ncell_cli::text::is_unsafe_char(*ch))
+                        .collect::<String>();
+                    editor.insert(&text);
+                    Action::Continue
+                }
+                Event::Resize(..) => {
+                    dirty = true;
+                    Action::Continue
+                }
+                _ => Action::Continue,
+            };
+            if action != Action::Continue {
+                break;
             }
-            Event::Paste(text) => {
-                let text = text
-                    .chars()
-                    .map(|ch| if ch.is_whitespace() { ' ' } else { ch })
-                    .filter(|ch| !ncell_cli::text::is_unsafe_char(*ch))
-                    .collect::<String>();
-                editor.insert(&text);
-                Action::Continue
-            }
-            _ => Action::Continue,
-        };
+        }
+        if step_prompt_scroll(&mut transcript, &mut smooth_scroll, Instant::now()) {
+            dirty = true;
+        }
         if action == Action::Continue {
             continue;
         }
@@ -2078,7 +2285,7 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
             }
             value => value,
         };
-        let before_wrapped = transcript.wrapped_lines(view_size().0, false).len();
+        let before_wrapped = transcript.wrapped_len(view_size().0, false);
         transcript.push_str(&format!(
             "{}{}\n\n",
             paint(TEAL, PROMPT),
@@ -2122,7 +2329,7 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
                     &mut transcript,
                     reserved,
                     before_wrapped,
-                    &mut scroll_rate,
+                    &mut smooth_scroll,
                     !external_editor,
                 ) {
                     Err(error) => {
@@ -2153,9 +2360,9 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
             // The Message case already continued above; treat a stray one as a notice.
             Err(ParseError::Message(message)) => editor.message = Some(message),
         }
-        let run_end_wrapped = transcript.wrapped_lines(view_size().0, true).len();
+        let run_end_wrapped = transcript.wrapped_len(view_size().0, true);
         transcript.push_str("\n");
-        let after_wrapped = transcript.wrapped_lines(view_size().0, false).len();
+        let after_wrapped = transcript.wrapped_len(view_size().0, false);
         reserved = consume_reserved(reserved, after_wrapped.saturating_sub(before_wrapped));
         if transcript.scroll > 0 {
             let total_after = after_wrapped + 1 + reserved;

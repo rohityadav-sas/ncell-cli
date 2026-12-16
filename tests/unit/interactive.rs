@@ -417,6 +417,57 @@ fn scroll_rate_grants_every_notched_tick_but_caps_smooth_scroll_floods() {
 }
 
 #[test]
+fn smooth_scroll_glides_row_by_row_eases_page_jumps_and_reverses_immediately() {
+    let start = Instant::now();
+    let mut smooth = SmoothScroll::default();
+
+    // A single notched wheel tick (+3) glides 1 line per frame over 3 steps.
+    smooth.queue_wheel(3, start);
+    assert_eq!(smooth.advance(start), 1);
+    assert_eq!(smooth.advance(start + Duration::from_millis(4)), 0);
+    assert_eq!(smooth.advance(start + SmoothScroll::FRAME), 1);
+    assert_eq!(smooth.advance(start + SmoothScroll::FRAME * 2), 1);
+    assert!(!smooth.is_active());
+
+    // Reversing direction clears stale momentum instead of eating old steps first.
+    smooth.queue_wheel(3, start + SmoothScroll::FRAME * 3);
+    smooth.queue_wheel(-3, start + SmoothScroll::FRAME * 3);
+    assert_eq!(smooth.advance(start + SmoothScroll::FRAME * 3), -1);
+
+    // Page jumps accelerate initially and decelerate smoothly to 1-line landings.
+    let mut page = SmoothScroll::default();
+    page.queue_page(24);
+    let mut steps = Vec::new();
+    for frame in 0..40u32 {
+        let s = page.advance(start + SmoothScroll::FRAME * frame);
+        if s != 0 {
+            steps.push(s);
+        }
+    }
+    assert_eq!(steps.iter().sum::<isize>(), 24);
+    assert!(steps[0] > 1);
+    assert_eq!(steps.last().copied(), Some(1));
+    assert!(!page.is_active());
+}
+
+#[test]
+fn transcript_wrap_cache_slices_and_re_wraps_when_width_changes() {
+    let mut transcript = Transcript::default();
+    transcript.push_str("short line\nthis is a much longer line that wraps at 20 columns\n");
+    let full_40 = transcript.wrapped_lines(40, false);
+    assert_eq!(transcript.wrapped_len(40, false), full_40.len());
+    assert_eq!(
+        transcript.copy_range(40, false, 1, full_40.len()),
+        full_40[1..]
+    );
+
+    // Changing terminal width refreshes the cached wrapped lines cleanly.
+    let full_20 = transcript.wrapped_lines(20, false);
+    assert!(full_20.len() > full_40.len());
+    assert_eq!(transcript.wrapped_len(20, false), full_20.len());
+}
+
+#[test]
 fn new_command_and_option_descriptions_fit_without_clipping_at_80_columns() {
     let completer = Completer::new();
     for input in [
