@@ -1,7 +1,5 @@
 # Midnight Subscribe Automation (Plug & Play)
 
-Isolated from the Rust CLI (`src/` and release binaries). Uses manual / webhook `workflow_dispatch` only so no scheduled GitHub Actions run automatically unless you wire a trigger.
-
 ## One-Command Zero-Install Setup
 
 Anyone (even without cloning this repo or installing `ncell`) only needs Python 3 and [`gh` CLI](https://cli.github.com/):
@@ -33,8 +31,3 @@ If you prefer not to use `gh` CLI:
    *(Create the fine-grained PAT with `Actions: Read and write` scoped only to your forked repo.)*
 
 ---
-
-## How Accuracy & Security Work
-- **Zero-binary, persistent-socket execution**: The workflow runs [`midnight_subscribe.py`](midnight_subscribe.py) directly over Python `http.client.HTTPSConnection` (`TCP_NODELAY`) without compiling Rust or spawning `ncell`/`curl` at midnight.
-- **Single-secret encrypted state**: Rotated `refresh_token` state is saved in GitHub Actions Cache (`.ncell-state/session.enc`), AES-256-CBC encrypted with `sha256(NCELL_SESSION)`. Re-seeding `NCELL_SESSION` automatically rotates the key and ignores stale cache. *(Optional private Gist storage via `NCELL_GIST_ID`, `NCELL_GIST_TOKEN`, and `NCELL_SESSION_KEY` is still supported.)*
-- **RTT compensation & automatic retry**: Wakes 5 minutes early (`23:55` NPT) to skip VM queue jitter, refreshes the token cleanly, measures warm TLS `HEAD /` probes to `sca.ncell.com.np`, and fires `POST /v1.0/billingmgt/product/subscribe` at `00:00:01.025 +05:45 - (min_rtt / 2)`. If the plan isn't unlocked yet or Ncell rejects the initial attempt, it automatically retries up to `10` times (`2.5s` apart with fresh `requestId`s and pre-warmed TLS sockets) until subscribed.
