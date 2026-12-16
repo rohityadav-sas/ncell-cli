@@ -72,15 +72,6 @@ ID      Plan                             Price    Validity
 987     28 Day : 850 All Net SMS       Rs. 125      28 DAY
 ```
 
-## Features
-
-- **Account & Profile**: `balance`, `profile` (grouped Account, SIM & Plan, PIN/PUK, Secondary Numbers, Linked Accounts), `account`
-- **Plans & SIM**: `plans`, `plans search`, `plans subscribe`, `sim services`, `sim unsubscribe`, `sim payg [status|enable|disable]`, `sim block`
-- **Usage & Logs**: `usage` (`details` with OTP-verified CDR), `history packs|recharge|transfer|missed-calls`
-- **Loans, Money & Recharge**: `saapati`, `transfer` (Balance Transfer & Credit Me), `gift` (`list`, `send`, `vouchers`, `activate`, `history`), `recharge` (`info`, `card`, `online`)
-- **Loyalty, Messaging & More**: `rewardz` (`status`, `offers`, `redeem`, `history`, `expiring`), `sms` (`status`, `send-free`), `game`, `centers`, `script`
-- **Safety & Automation**: `--dry-run`, `--yes`, `--json`, and interactive shell completion (`ncell`) everywhere
-
 ## Interactive mode
 
 ```sh
