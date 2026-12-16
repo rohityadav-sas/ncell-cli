@@ -1,6 +1,5 @@
 use super::super::{Args, Sort, script};
 use clap::{Arg, Command, CommandFactory, ValueEnum};
-use ncell_cli::api::DEFAULT_PLAN_CATEGORY;
 use std::{collections::HashSet, ops::Range, path::Path};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11,8 +10,6 @@ pub(super) struct Suggestion {
     pub continue_input: bool,
     pub open_subcommands: bool,
     pub append_space: bool,
-    pub subscription_category: Option<u64>,
-    pub pack_categories: Vec<u64>,
 }
 impl Suggestion {
     fn new(value: impl Into<String>, description: impl Into<String>, kind: char) -> Self {
@@ -23,8 +20,6 @@ impl Suggestion {
             continue_input: false,
             open_subcommands: false,
             append_space: true,
-            subscription_category: None,
-            pack_categories: Vec::new(),
         }
     }
 }
@@ -35,11 +30,9 @@ pub(super) struct Completion {
     pub replace: Range<usize>,
     pub hint: Option<String>,
     pub sort_hint: bool,
-    pub needs_categories: bool,
     pub needs_packs: bool,
     pub pack_query: String,
-    pub pack_category: Option<u64>,
-    pub category_status: Option<String>,
+    pub pack_status: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -107,13 +100,7 @@ impl Completer {
         Self { root }
     }
 
-    pub fn complete(
-        &self,
-        input: &str,
-        cursor: usize,
-        explicit: bool,
-        categories: &[Suggestion],
-    ) -> Completion {
+    pub fn complete(&self, input: &str, cursor: usize, explicit: bool) -> Completion {
         let before = &input[..cursor];
         let mut words = tokens(before);
         let active = if words.last().is_some_and(|word| word.end == cursor) {
@@ -226,13 +213,10 @@ impl Completer {
         }
         if let Some(arg) = expecting {
             let value = inline_flag.map_or(prefix, |(_, value)| value);
-            result.needs_categories = (explicit || !value.is_empty())
-                && arg.get_id() == "category"
-                && arg.get_possible_values().is_empty();
             result.sort_hint = arg.get_id() == "sort";
             result.hint = Some(value_hint(arg));
             if explicit || !value.is_empty() {
-                result.suggestions = value_suggestions(arg, value, &path, categories);
+                result.suggestions = value_suggestions(arg, value, &path);
                 if let Some((flag, _)) = inline_flag {
                     for suggestion in &mut result.suggestions {
                         suggestion.value = format!("{flag}={}", suggestion.value);
@@ -277,7 +261,7 @@ impl Completer {
             if visible && !prefix.starts_with('-') && !complete_value {
                 result
                     .suggestions
-                    .extend(value_suggestions(arg, prefix, &path, categories));
+                    .extend(value_suggestions(arg, prefix, &path));
                 if variadic_used && arg.get_id() == "ids" {
                     result.suggestions.retain(|item| item.value != "all");
                 }
@@ -328,16 +312,6 @@ impl Completer {
         {
             result.needs_packs = true;
             result.pack_query = prefix.into();
-            let all = tokens(input);
-            result.pack_category = all.iter().enumerate().find_map(|(index, word)| {
-                if word.value == "--category" {
-                    all.get(index + 1).and_then(|next| next.value.parse().ok())
-                } else {
-                    word.value
-                        .strip_prefix("--category=")
-                        .and_then(|value| value.parse().ok())
-                }
-            });
         }
         if visible {
             if can_subcommand && !prefix.starts_with('-') {
@@ -441,7 +415,6 @@ fn valid_value(arg: &Arg, value: &str, path: &[&str]) -> bool {
     match arg.get_id().as_str() {
         "number" | "alt_number" => ncell_cli::auth::normalize_number(value).is_ok(),
         "offer_type" | "start" | "months" => value.parse::<u64>().is_ok(),
-        "category" if arg.get_possible_values().is_empty() => value.parse::<u64>().is_ok(),
         "category" => arg
             .get_possible_values()
             .iter()
@@ -502,7 +475,6 @@ fn value_hint(arg: &Arg) -> String {
         "sort" if arg.get_possible_values().is_empty() => {
             "add , for another field (id:asc,price:asc,validity:asc)".into()
         }
-        "category" if arg.get_possible_values().is_empty() => "<category> Choose a category".into(),
         "count" => "<count> Positive number, or all".into(),
         "delay" => "<delay> Duration such as 1.5s, 2m, 1h".into(),
         "days" => "<days> Number of days (e.g. 7)".into(),
@@ -516,18 +488,8 @@ fn value_hint(arg: &Arg) -> String {
         }
     }
 }
-fn value_suggestions(
-    arg: &Arg,
-    prefix: &str,
-    path: &[&str],
-    categories: &[Suggestion],
-) -> Vec<Suggestion> {
+fn value_suggestions(arg: &Arg, prefix: &str, path: &[&str]) -> Vec<Suggestion> {
     match arg.get_id().as_str() {
-        "category" if arg.get_possible_values().is_empty() => categories
-            .iter()
-            .filter(|item| item.value.starts_with(prefix))
-            .cloned()
-            .collect(),
         "sort" if arg.get_possible_values().is_empty() => {
             let split = prefix.rfind(',').map_or(0, |index| index + 1);
             let (head, tail) = prefix.split_at(split);
@@ -805,173 +767,65 @@ pub(super) fn file_suggestions(
     found
 }
 
-pub(super) fn categories(response: &serde_json::Value) -> Result<Vec<Suggestion>, String> {
-    let tags = response["tags"]
+pub(super) fn packs_from_catalog(catalog: &serde_json::Value) -> Result<Vec<Suggestion>, String> {
+    let packages = catalog["availablePackages"]
         .as_array()
-        .ok_or("Ncell returned invalid categories")?;
-    Ok(tags
+        .ok_or("Invalid plans response")?;
+    let mut packs = std::collections::BTreeMap::<u64, Suggestion>::new();
+    for pack in packages
         .iter()
-        .filter_map(|tag| {
-            let id = tag["id"].as_u64().map(|id| id.to_string()).or_else(|| {
-                tag["id"]
-                    .as_str()
-                    .filter(|id| id.parse::<u64>().is_ok())
-                    .map(str::to_owned)
-            })?;
-            let name = tag["name"].as_str()?.trim();
-            let group = tag["categories"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|category| category["displayName"].as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            Some(Suggestion::new(
-                id,
-                if group.is_empty() {
-                    name.to_owned()
+        .chain(catalog["bestOffers"].as_array().into_iter().flatten())
+    {
+        let id = pack["id"]
+            .as_u64()
+            .or_else(|| pack["id"].as_str().and_then(|id| id.parse().ok()))
+            .ok_or("Invalid pack ID")?;
+        if packs.contains_key(&id) {
+            continue;
+        }
+        let raw = pack["displayInfo"]["displayName"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .or_else(|| pack["ncellName"].as_str())
+            .or_else(|| pack["productName"].as_str())
+            .unwrap_or("Pack");
+        // Dropdown text comes from the server; drop control characters here
+        // so a hostile pack name cannot inject terminal escapes.
+        let name: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+        let name = if name.is_empty() {
+            "Pack".to_owned()
+        } else {
+            name
+        };
+        let price = pack["productOfferingPrice"]["price"].as_str().unwrap_or("");
+        let price = price.strip_suffix(".00").unwrap_or(price);
+        packs.insert(
+            id,
+            Suggestion::new(
+                id.to_string(),
+                if price.is_empty() {
+                    name
                 } else {
-                    format!("{name} · {group}")
+                    format!("{name} · Rs. {price}")
                 },
                 '›',
-            ))
+            ),
+        );
+    }
+    Ok(packs.into_values().collect())
+}
+
+pub(super) fn pack_suggestions(packs: &[Suggestion], query: &str) -> Vec<Suggestion> {
+    let query_lower = query.to_lowercase();
+    packs
+        .iter()
+        .filter(|pack| {
+            pack.value.starts_with(query) || pack.description.to_lowercase().contains(&query_lower)
         })
-        .collect())
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
 #[path = "../../../tests/unit/interactive_completion.rs"]
 mod tests;
-
-#[cfg(test)]
-pub(super) fn supported_category_ids(response: &serde_json::Value) -> Result<Vec<u64>, String> {
-    let tags = response["tags"]
-        .as_array()
-        .ok_or("Invalid category response")?;
-    tags.iter()
-        .filter(|tag| {
-            tag["categories"].as_array().is_some_and(|types| {
-                types.iter().any(|kind| {
-                    matches!(
-                        kind["name"].as_str(),
-                        Some("GSM_DATA" | "GSM_VOICE" | "GSM_SMS")
-                    )
-                })
-            })
-        })
-        .map(|tag| {
-            tag["id"]
-                .as_u64()
-                .or_else(|| tag["id"].as_str()?.parse().ok())
-                .ok_or_else(|| "Invalid category ID".to_owned())
-        })
-        .collect()
-}
-
-pub(super) fn merge_fetched_packs(
-    fetched: Vec<(u64, serde_json::Value)>,
-) -> Result<Vec<Suggestion>, String> {
-    let mut packs = std::collections::BTreeMap::<u64, Suggestion>::new();
-    for (category, result) in fetched {
-        for pack in result["availablePackages"]
-            .as_array()
-            .ok_or("Invalid plans response")?
-        {
-            let id = pack["id"]
-                .as_u64()
-                .or_else(|| pack["id"].as_str().and_then(|id| id.parse().ok()))
-                .ok_or("Invalid pack ID")?;
-            if let Some(existing) = packs.get_mut(&id) {
-                if !existing.pack_categories.contains(&category) {
-                    existing.pack_categories.push(category);
-                }
-                continue;
-            }
-            let raw = pack["displayInfo"]["displayName"]
-                .as_str()
-                .filter(|name| !name.is_empty())
-                .or_else(|| pack["ncellName"].as_str())
-                .or_else(|| pack["productName"].as_str())
-                .unwrap_or("Pack");
-            // Dropdown text comes from the server; drop control characters here
-            // so a hostile pack name cannot inject terminal escapes.
-            let name: String = raw.chars().filter(|ch| !ch.is_control()).collect();
-            let name = if name.is_empty() {
-                "Pack".to_owned()
-            } else {
-                name
-            };
-            let price = pack["productOfferingPrice"]["price"].as_str().unwrap_or("");
-            let price = price.strip_suffix(".00").unwrap_or(price);
-            let mut item = Suggestion::new(
-                id.to_string(),
-                if price.is_empty() {
-                    name.to_owned()
-                } else {
-                    format!("{name} · Rs. {price}")
-                },
-                '›',
-            );
-            item.pack_categories.push(category);
-            packs.insert(id, item);
-        }
-    }
-    Ok(packs.into_values().collect())
-}
-
-pub(super) fn packs_from_catalog(catalog: &serde_json::Value) -> Result<Vec<Suggestion>, String> {
-    let packages = catalog["availablePackages"]
-        .as_array()
-        .ok_or("Invalid plans response")?;
-    let mut by_category: std::collections::BTreeMap<u64, Vec<serde_json::Value>> =
-        std::collections::BTreeMap::new();
-    for pack in packages {
-        let cat_id = pack["categoryId"]
-            .as_u64()
-            .or_else(|| pack["categoryId"].as_str().and_then(|s| s.parse().ok()))
-            .unwrap_or(DEFAULT_PLAN_CATEGORY);
-        by_category.entry(cat_id).or_default().push(pack.clone());
-    }
-    let fetched = by_category
-        .into_iter()
-        .map(|(cat, list)| (cat, serde_json::json!({ "availablePackages": list })))
-        .collect();
-    merge_fetched_packs(fetched)
-}
-
-pub(super) fn pack_suggestions(
-    packs: &[Suggestion],
-    query: &str,
-    category: Option<u64>,
-) -> Vec<Suggestion> {
-    packs
-        .iter()
-        .filter(|pack| {
-            category.is_none_or(|id| pack.pack_categories.contains(&id))
-                && (pack.value.starts_with(query)
-                    || pack
-                        .description
-                        .to_lowercase()
-                        .contains(&query.to_lowercase()))
-        })
-        .map(|pack| {
-            let mut item = pack.clone();
-            if category.is_none() {
-                let chosen = if pack.pack_categories.contains(&DEFAULT_PLAN_CATEGORY) {
-                    DEFAULT_PLAN_CATEGORY
-                } else {
-                    *pack
-                        .pack_categories
-                        .iter()
-                        .min()
-                        .unwrap_or(&DEFAULT_PLAN_CATEGORY)
-                };
-                if chosen != DEFAULT_PLAN_CATEGORY {
-                    item.subscription_category = Some(chosen);
-                    item.continue_input = true;
-                }
-            }
-            item
-        })
-        .collect()
-}

@@ -167,9 +167,6 @@ enum AccountCommand {
 
 #[derive(clap::Args, Clone)]
 struct PlanOptions {
-    /// Plan category ID
-    #[arg(long)]
-    category: Option<u64>,
     /// Sort by a column
     #[arg(long, value_delimiter = ',', value_parser = parse_sort, default_value = "price", value_name = "FIELD[:asc|desc],...")]
     sort: Vec<(Sort, bool)>,
@@ -180,7 +177,7 @@ struct PlanOptions {
 
 #[derive(Subcommand, Clone)]
 enum PlanCommand {
-    /// Search plans across categories
+    /// Search plans across all categories
     Search {
         keyword: String,
         #[command(flatten)]
@@ -189,9 +186,6 @@ enum PlanCommand {
     /// Subscribe to a plan
     Subscribe {
         id: String,
-        /// Plan category ID
-        #[arg(long)]
-        category: Option<u64>,
         /// Skip confirmation prompt
         #[arg(long)]
         yes: bool,
@@ -865,56 +859,20 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
             }
         },
         Command::Plans {
-            action:
-                Some(PlanCommand::Subscribe {
-                    id,
-                    category,
-                    yes,
-                    dry_run,
-                }),
+            action: Some(PlanCommand::Subscribe { id, yes, dry_run }),
             ..
         } => {
             // Look up the plan first so the prompt can show its real name and price.
-            // The interactive shell already holds the plan the user picked and
-            // passes it along; anything missing or mismatched falls back to a lookup.
-            let show_progress = category.is_none() && !args.json && io::stderr().is_terminal();
-            let progress_shown = std::sync::atomic::AtomicBool::new(false);
-            let progress_lock = std::sync::Mutex::new(());
-            let lookup = authenticated(runtime.client()?, |client, account, _| {
-                let catalog = if let Some(cat_id) = category {
-                    client.search_plans(&account.msisdn, &account.access_token, cat_id, "")?
-                } else {
-                    match load_cached_plans(&account.msisdn, PLAN_SEARCH_CACHE_TTL_SECS) {
-                        Some(cached) => cached,
-                        None => {
-                            if show_progress {
-                                progress_shown.store(true, std::sync::atomic::Ordering::Relaxed);
-                                let mut stderr = io::stderr().lock();
-                                let _ = write!(stderr, "\rLoading plans...\x1b[K");
-                                let _ = stderr.flush();
-                            }
-                            let fetched = client.category_plans_all(
-                                &account.msisdn,
-                                &account.access_token,
-                                |done, total, _| {
-                                    if !show_progress {
-                                        return;
-                                    }
-                                    if let Ok(_guard) = progress_lock.lock() {
-                                        let mut stderr = io::stderr().lock();
-                                        let _ = write!(
-                                            stderr,
-                                            "\rLoading plans... {done}/{total}\x1b[K"
-                                        );
-                                        let _ = stderr.flush();
-                                    }
-                                },
-                            )?;
-                            save_cached_plans(&account.msisdn, &fetched);
-                            fetched
-                        }
-                    }
-                };
+            let show_progress = !args.json && io::stderr().is_terminal();
+            let plan = authenticated(runtime.client()?, |client, account, _| {
+                let catalog = load_plans_catalog(
+                    client,
+                    &account.msisdn,
+                    &account.access_token,
+                    false,
+                    show_progress,
+                    "Loading plans",
+                )?;
                 catalog["availablePackages"]
                     .as_array()
                     .ok_or(Error::InvalidResponse)?
@@ -923,13 +881,7 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
                     .find(|p| plan_id_matches(&p["id"], &id))
                     .cloned()
                     .ok_or(Error::InvalidInput("Plan ID not found"))
-            });
-            if progress_shown.load(std::sync::atomic::Ordering::Relaxed) {
-                let mut stderr = io::stderr().lock();
-                let _ = write!(stderr, "\r\x1b[K");
-                let _ = stderr.flush();
-            }
-            let plan = lookup?;
+            })?;
             let name = text(&plan["displayInfo"]["displayName"]).trim().to_owned();
             let price = plan_price(&plan);
             if dry_run {
@@ -1067,53 +1019,20 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
         }
         Command::Plans {
             id: Some(id),
-            options: PlanOptions {
-                category, refresh, ..
-            },
+            options: PlanOptions { refresh, .. },
             action: None,
         } => {
             let id = id.to_string();
-            let show_progress = category.is_none() && !args.json && io::stderr().is_terminal();
-            let progress_shown = std::sync::atomic::AtomicBool::new(false);
-            let progress_lock = std::sync::Mutex::new(());
-            let lookup = authenticated(runtime.client()?, |client, account, _| {
-                let catalog = if let Some(cat_id) = category {
-                    client.search_plans(&account.msisdn, &account.access_token, cat_id, "")?
-                } else {
-                    match (!refresh)
-                        .then(|| load_cached_plans(&account.msisdn, PLAN_SEARCH_CACHE_TTL_SECS))
-                        .flatten()
-                    {
-                        Some(cached) => cached,
-                        None => {
-                            if show_progress {
-                                progress_shown.store(true, std::sync::atomic::Ordering::Relaxed);
-                                let mut stderr = io::stderr().lock();
-                                let _ = write!(stderr, "\rLoading plans...\x1b[K");
-                                let _ = stderr.flush();
-                            }
-                            let fetched = client.category_plans_all(
-                                &account.msisdn,
-                                &account.access_token,
-                                |done, total, _| {
-                                    if !show_progress {
-                                        return;
-                                    }
-                                    if let Ok(_guard) = progress_lock.lock() {
-                                        let mut stderr = io::stderr().lock();
-                                        let _ = write!(
-                                            stderr,
-                                            "\rLoading plans... {done}/{total}\x1b[K"
-                                        );
-                                        let _ = stderr.flush();
-                                    }
-                                },
-                            )?;
-                            save_cached_plans(&account.msisdn, &fetched);
-                            fetched
-                        }
-                    }
-                };
+            let show_progress = !args.json && io::stderr().is_terminal();
+            let plan = authenticated(runtime.client()?, |client, account, _| {
+                let catalog = load_plans_catalog(
+                    client,
+                    &account.msisdn,
+                    &account.access_token,
+                    refresh,
+                    show_progress,
+                    "Loading plans",
+                )?;
                 catalog["availablePackages"]
                     .as_array()
                     .ok_or(Error::InvalidResponse)?
@@ -1122,13 +1041,7 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
                     .find(|plan| plan_id_matches(&plan["id"], &id))
                     .cloned()
                     .ok_or(Error::InvalidInput("Plan ID not found"))
-            });
-            if progress_shown.load(std::sync::atomic::Ordering::Relaxed) {
-                let mut stderr = io::stderr().lock();
-                let _ = write!(stderr, "\r\x1b[K");
-                let _ = stderr.flush();
-            }
-            let plan = lookup?;
+            })?;
             if args.json {
                 script::emit_json(plan);
             } else {
@@ -1138,25 +1051,19 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
         command @ (Command::Balance | Command::Profile | Command::Plans { .. }) => {
             let profile = matches!(command, Command::Profile);
             let plans = matches!(command, Command::Plans { .. });
-            let (plan_category, plan_sort, keyword, global_plans, plan_refresh) = match &command {
+            let (plan_sort, keyword, plan_refresh) = match &command {
                 Command::Plans {
                     action: Some(PlanCommand::Search { keyword, options }),
                     ..
                 } => (
-                    options.category,
                     Some(options.sort.as_slice()),
                     keyword.as_str(),
-                    options.category.is_none(),
                     options.refresh,
                 ),
-                Command::Plans { options, .. } => (
-                    options.category,
-                    Some(options.sort.as_slice()),
-                    "",
-                    options.category.is_none(),
-                    options.refresh,
-                ),
-                _ => (None, None, "", false, false),
+                Command::Plans { options, .. } => {
+                    (Some(options.sort.as_slice()), "", options.refresh)
+                }
+                _ => (None, "", false),
             };
             if matches!(
                 &command,
@@ -1168,74 +1075,34 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
             {
                 return Err(Error::InvalidInput("Search text cannot be empty"));
             }
-            let show_progress = global_plans && !args.json && io::stderr().is_terminal();
+            let show_progress = plans && !args.json && io::stderr().is_terminal();
             let progress_verb = if keyword.is_empty() {
                 "Loading plans"
             } else {
                 "Searching plans"
             };
-            let progress_shown = std::sync::atomic::AtomicBool::new(false);
-            let progress_lock = std::sync::Mutex::new(());
-            let fetch_result = authenticated(runtime.client()?, |client, account, _| {
-                let data = if plans && global_plans {
-                    let catalog = match (!plan_refresh)
-                        .then(|| load_cached_plans(&account.msisdn, PLAN_SEARCH_CACHE_TTL_SECS))
-                        .flatten()
-                    {
-                        Some(cached) => cached,
-                        None => {
-                            if show_progress {
-                                progress_shown.store(true, std::sync::atomic::Ordering::Relaxed);
-                                let mut stderr = io::stderr().lock();
-                                let _ = write!(stderr, "\r{progress_verb}...\x1b[K");
-                                let _ = stderr.flush();
-                            }
-                            let fetched = client.category_plans_all(
-                                &account.msisdn,
-                                &account.access_token,
-                                |done, total, _| {
-                                    if !show_progress {
-                                        return;
-                                    }
-                                    if let Ok(_guard) = progress_lock.lock() {
-                                        let mut stderr = io::stderr().lock();
-                                        let _ = write!(
-                                            stderr,
-                                            "\r{progress_verb}... {done}/{total}\x1b[K"
-                                        );
-                                        let _ = stderr.flush();
-                                    }
-                                },
-                            )?;
-                            save_cached_plans(&account.msisdn, &fetched);
-                            fetched
-                        }
-                    };
+            let (mut data, number) = authenticated(runtime.client()?, |client, account, _| {
+                let data = if plans {
+                    let catalog = load_plans_catalog(
+                        client,
+                        &account.msisdn,
+                        &account.access_token,
+                        plan_refresh,
+                        show_progress,
+                        progress_verb,
+                    )?;
                     if keyword.is_empty() {
                         catalog
                     } else {
                         filter_plans_by_keyword(catalog, keyword)
                     }
-                } else if plans {
-                    client.search_plans(
-                        &account.msisdn,
-                        &account.access_token,
-                        plan_category.ok_or(Error::InvalidResponse)?,
-                        keyword,
-                    )?
                 } else if profile {
                     client.profile(&account.msisdn, &account.access_token)?
                 } else {
                     client.balance(&account.msisdn, &account.access_token)?
                 };
                 Ok((data, account.msisdn.clone()))
-            });
-            if progress_shown.load(std::sync::atomic::Ordering::Relaxed) {
-                let mut stderr = io::stderr().lock();
-                let _ = write!(stderr, "\r\x1b[K");
-                let _ = stderr.flush();
-            }
-            let (mut data, number) = fetch_result?;
+            })?;
             if let Some(sort) = plan_sort {
                 let cmp = |a: &Value, b: &Value| {
                     sort.iter()
@@ -1261,16 +1128,14 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
                     .as_array()
                     .ok_or(Error::InvalidResponse)?;
                 if plans.is_empty() {
-                    if global_plans && !keyword.is_empty() {
+                    if !keyword.is_empty() {
                         println!("No plans matched your search across all categories.");
-                    } else if global_plans {
-                        println!("No plans available for this account.");
                     } else {
-                        println!("No plans available for this category and account.");
+                        println!("No plans available for this account.");
                     }
                     return Ok(());
                 }
-                let best_offers = if global_plans && keyword.is_empty() {
+                let best_offers = if keyword.is_empty() {
                     data["bestOffers"]
                         .as_array()
                         .map(Vec::as_slice)
@@ -1299,163 +1164,120 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
                     .max()
                     .unwrap_or(8)
                     .max(8);
-                if global_plans {
-                    let section = AnsiColor::Cyan.on_default().bold();
-                    if !best_offers.is_empty() {
-                        let dim = Style::new().dimmed();
-                        anstream::println!("{section}Best Offers{section:#}");
-                        anstream::println!(
-                            "{dim}{:<6}  {:<width$}  {:>12}  {:>val_width$}{dim:#}",
-                            "ID",
-                            "Plan",
-                            "Price",
-                            "Validity"
+                let section = AnsiColor::Cyan.on_default().bold();
+                if !best_offers.is_empty() {
+                    let dim = Style::new().dimmed();
+                    anstream::println!("{section}Best Offers{section:#}");
+                    anstream::println!(
+                        "{dim}{:<6}  {:<width$}  {:>12}  {:>val_width$}{dim:#}",
+                        "ID",
+                        "Plan",
+                        "Price",
+                        "Validity"
+                    );
+                    anstream::println!("{dim}{}{dim:#}", "─".repeat(width + val_width + 24));
+                    for (plan, validity) in best_offers.iter().zip(best_validities) {
+                        println!(
+                            "{:<6}  {:<width$}  {:>12}  {:>val_width$}",
+                            text(&plan["id"]),
+                            text(&plan["displayInfo"]["displayName"]).trim(),
+                            plan_price(plan),
+                            validity
                         );
-                        anstream::println!("{dim}{}{dim:#}", "─".repeat(width + val_width + 24));
-                        for (plan, validity) in best_offers.iter().zip(best_validities) {
-                            println!(
-                                "{:<6}  {:<width$}  {:>12}  {:>val_width$}",
-                                text(&plan["id"]),
-                                text(&plan["displayInfo"]["displayName"]).trim(),
-                                plan_price(plan),
-                                validity
-                            );
-                        }
+                    }
+                    println!();
+                }
+                let mut group_order: Vec<String> = Vec::new();
+                let mut groups: std::collections::HashMap<String, Vec<(&Value, String)>> =
+                    std::collections::HashMap::new();
+                for (plan, validity) in plans.iter().zip(validities) {
+                    let name = text(&plan["categoryName"]);
+                    let label = if name.trim().is_empty() {
+                        plan["categoryId"].to_string()
+                    } else {
+                        name.trim().to_owned()
+                    };
+                    if !groups.contains_key(&label) {
+                        group_order.push(label.clone());
+                    }
+                    groups.entry(label).or_default().push((plan, validity));
+                }
+                group_order.sort();
+                let search_tokens = keyword_tokens(keyword);
+                let highlight = AnsiColor::Yellow.on_default().bold();
+                let dim = Style::new().dimmed();
+                let table_width = width + val_width + 24;
+                let snippet_max = table_width.saturating_sub(8).max(40);
+                for (idx, label) in group_order.iter().enumerate() {
+                    if idx > 0 {
                         println!();
                     }
-                    let mut group_order: Vec<String> = Vec::new();
-                    let mut groups: std::collections::HashMap<String, Vec<(&Value, String)>> =
-                        std::collections::HashMap::new();
-                    for (plan, validity) in plans.iter().zip(validities) {
-                        let name = text(&plan["categoryName"]);
-                        let id = plan["categoryId"].to_string();
-                        let label = if name.trim().is_empty() {
-                            id
-                        } else {
-                            format!("{} ({id})", name.trim())
-                        };
-                        if !groups.contains_key(&label) {
-                            group_order.push(label.clone());
-                        }
-                        groups.entry(label).or_default().push((plan, validity));
-                    }
-                    group_order.sort();
-                    let search_tokens = keyword_tokens(keyword);
-                    let highlight = AnsiColor::Yellow.on_default().bold();
-                    let dim = Style::new().dimmed();
-                    let table_width = width + val_width + 24;
-                    let snippet_max = table_width.saturating_sub(8).max(40);
-                    for (idx, label) in group_order.iter().enumerate() {
-                        if idx > 0 {
-                            println!();
-                        }
-                        anstream::println!("{section}{label}{section:#}");
-                        anstream::println!(
-                            "{dim}{:<6}  {:<width$}  {:>12}  {:>val_width$}{dim:#}",
-                            "ID",
-                            "Plan",
-                            "Price",
-                            "Validity"
-                        );
-                        anstream::println!("{dim}{}{dim:#}", "─".repeat(table_width));
-                        if let Some(items) = groups.get(label) {
-                            for (plan, validity) in items {
-                                let id_str = text(&plan["id"]);
-                                let name_raw = text(&plan["displayInfo"]["displayName"]);
-                                let name_str = name_raw.trim();
-                                let price_str = plan_price(plan);
-                                if search_tokens.is_empty() {
-                                    println!(
-                                        "{:<6}  {:<width$}  {:>12}  {:>val_width$}",
-                                        id_str, name_str, price_str, validity
-                                    );
-                                } else {
-                                    anstream::println!(
-                                        "{}  {}  {}  {}",
-                                        pad_highlighted(
-                                            &id_str,
-                                            6,
-                                            false,
-                                            &search_tokens,
-                                            highlight
-                                        ),
-                                        pad_highlighted(
-                                            name_str,
-                                            width,
-                                            false,
-                                            &search_tokens,
-                                            highlight
-                                        ),
-                                        pad_highlighted(
-                                            &price_str,
-                                            12,
-                                            true,
-                                            &search_tokens,
-                                            highlight
-                                        ),
-                                        pad_highlighted(
-                                            validity,
-                                            val_width,
-                                            true,
-                                            &search_tokens,
-                                            highlight
-                                        ),
-                                    );
-                                    if let Some(snippet) = matching_extra_snippet(
-                                        plan,
-                                        &id_str,
+                    anstream::println!("{section}{label}{section:#}");
+                    anstream::println!(
+                        "{dim}{:<6}  {:<width$}  {:>12}  {:>val_width$}{dim:#}",
+                        "ID",
+                        "Plan",
+                        "Price",
+                        "Validity"
+                    );
+                    anstream::println!("{dim}{}{dim:#}", "─".repeat(table_width));
+                    if let Some(items) = groups.get(label) {
+                        for (plan, validity) in items {
+                            let id_str = text(&plan["id"]);
+                            let name_raw = text(&plan["displayInfo"]["displayName"]);
+                            let name_str = name_raw.trim();
+                            let price_str = plan_price(plan);
+                            if search_tokens.is_empty() {
+                                println!(
+                                    "{:<6}  {:<width$}  {:>12}  {:>val_width$}",
+                                    id_str, name_str, price_str, validity
+                                );
+                            } else {
+                                anstream::println!(
+                                    "{}  {}  {}  {}",
+                                    pad_highlighted(&id_str, 6, false, &search_tokens, highlight),
+                                    pad_highlighted(
                                         name_str,
-                                        &price_str,
-                                        validity,
+                                        width,
+                                        false,
                                         &search_tokens,
-                                        snippet_max,
-                                    ) {
-                                        anstream::println!(
-                                            "        {}",
-                                            highlight_tokens_with_base(
-                                                &snippet,
-                                                &search_tokens,
-                                                dim,
-                                                highlight
-                                            )
-                                        );
-                                    }
+                                        highlight
+                                    ),
+                                    pad_highlighted(
+                                        &price_str,
+                                        12,
+                                        true,
+                                        &search_tokens,
+                                        highlight
+                                    ),
+                                    pad_highlighted(
+                                        validity,
+                                        val_width,
+                                        true,
+                                        &search_tokens,
+                                        highlight
+                                    ),
+                                );
+                                if let Some(snippet) = matching_extra_snippet(
+                                    plan,
+                                    &id_str,
+                                    name_str,
+                                    &price_str,
+                                    validity,
+                                    &search_tokens,
+                                    snippet_max,
+                                ) {
+                                    anstream::println!(
+                                        "        {}",
+                                        highlight_tokens_with_base(
+                                            &snippet,
+                                            &search_tokens,
+                                            dim,
+                                            highlight
+                                        )
+                                    );
                                 }
                             }
-                        }
-                    }
-                } else {
-                    println!(
-                        "{:<6}  {:<width$}  {:>12}  {:>val_width$}",
-                        "ID", "Plan", "Price", "Validity"
-                    );
-                    println!("{}", "-".repeat(width + val_width + 24));
-                    let search_tokens = keyword_tokens(keyword);
-                    let highlight = AnsiColor::Yellow.on_default().bold();
-                    for (plan, validity) in plans.iter().zip(validities) {
-                        let id_str = text(&plan["id"]);
-                        let name_raw = text(&plan["displayInfo"]["displayName"]);
-                        let name_str = name_raw.trim();
-                        let price_str = plan_price(plan);
-                        if search_tokens.is_empty() {
-                            println!(
-                                "{:<6}  {:<width$}  {:>12}  {:>val_width$}",
-                                id_str, name_str, price_str, validity
-                            );
-                        } else {
-                            anstream::println!(
-                                "{}  {}  {}  {}",
-                                pad_highlighted(&id_str, 6, false, &search_tokens, highlight),
-                                pad_highlighted(name_str, width, false, &search_tokens, highlight),
-                                pad_highlighted(&price_str, 12, true, &search_tokens, highlight),
-                                pad_highlighted(
-                                    &validity,
-                                    val_width,
-                                    true,
-                                    &search_tokens,
-                                    highlight
-                                ),
-                            );
                         }
                     }
                 }
@@ -2218,15 +2040,8 @@ fn print_plan_details(plan: &Value) {
     println!("  {:<14} {}", "Price:", plan_price(plan));
     println!("  {:<14} {}", "Validity:", plan_validity(plan));
     let cat_name = text(&plan["categoryName"]);
-    let cat_id = &plan["categoryId"];
-    if !cat_name.trim().is_empty() || !cat_id.is_null() {
-        if !cat_name.trim().is_empty() && !cat_id.is_null() {
-            println!("  {:<14} {} ({cat_id})", "Category:", cat_name.trim());
-        } else if !cat_name.trim().is_empty() {
-            println!("  {:<14} {}", "Category:", cat_name.trim());
-        } else {
-            println!("  {:<14} {cat_id}", "Category:");
-        }
+    if !cat_name.trim().is_empty() {
+        println!("  {:<14} {}", "Category:", cat_name.trim());
     }
     let sub_code = text(&plan["techInfo"]["subscriptionCode"]);
     if !sub_code.trim().is_empty() {
@@ -2334,6 +2149,45 @@ fn save_cached_plans(msisdn: &str, data: &Value) {
         return;
     };
     save_cached_plans_to(&path, data, unix_now_secs());
+}
+
+fn load_plans_catalog(
+    client: &Client,
+    msisdn: &str,
+    access_token: &str,
+    refresh: bool,
+    show_progress: bool,
+    verb: &str,
+) -> Result<Value> {
+    if !refresh && let Some(cached) = load_cached_plans(msisdn, PLAN_SEARCH_CACHE_TTL_SECS) {
+        return Ok(cached);
+    }
+    let progress_shown = std::sync::atomic::AtomicBool::new(false);
+    let progress_lock = std::sync::Mutex::new(());
+    if show_progress {
+        progress_shown.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut stderr = io::stderr().lock();
+        let _ = write!(stderr, "\r{verb}...\x1b[K");
+        let _ = stderr.flush();
+    }
+    let fetched = client.category_plans_all(msisdn, access_token, |done, total, _| {
+        if !show_progress {
+            return;
+        }
+        if let Ok(_guard) = progress_lock.lock() {
+            let mut stderr = io::stderr().lock();
+            let _ = write!(stderr, "\r{verb}... {done}/{total}\x1b[K");
+            let _ = stderr.flush();
+        }
+    });
+    if progress_shown.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut stderr = io::stderr().lock();
+        let _ = write!(stderr, "\r\x1b[K");
+        let _ = stderr.flush();
+    }
+    let fetched = fetched?;
+    save_cached_plans(msisdn, &fetched);
+    Ok(fetched)
 }
 
 fn keyword_tokens(keyword: &str) -> Vec<String> {

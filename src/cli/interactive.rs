@@ -37,7 +37,6 @@ const MUTED: &str = "137;145;161";
 const BLUE: &str = "142;193;235";
 const BORDER: &str = "86;77;109";
 const PROMPT: &str = "  ❯ ";
-const CATEGORY_TTL: Duration = Duration::from_secs(ncell_cli::api::CATEGORY_TTL_SECS);
 const PACK_TTL: Duration = Duration::from_secs(300);
 
 fn paint(color: &str, value: &str) -> String {
@@ -269,14 +268,14 @@ enum CacheEvent {
 }
 
 #[derive(Default)]
-struct CategoryCache {
+struct PackCache {
     values: Vec<Suggestion>,
     loaded: Option<Instant>,
     pending: Option<mpsc::Receiver<CacheEvent>>,
     progress: Option<(usize, usize)>,
     error: Option<String>,
 }
-impl CategoryCache {
+impl PackCache {
     fn invalidate(&mut self) {
         *self = Self::default();
     }
@@ -318,18 +317,17 @@ impl CategoryCache {
         if disconnected {
             self.pending = None;
             self.progress = None;
-            self.error = Some("Could not load categories; press Ctrl+Space to retry".into());
+            self.error = Some("Could not load packs; press Ctrl+Space to retry".into());
             return true;
         }
         changed
     }
-    fn fresh(&self, pack_mode: bool) -> bool {
-        self.loaded.is_some_and(|loaded| {
-            loaded.elapsed() < if pack_mode { PACK_TTL } else { CATEGORY_TTL }
-        })
+    fn fresh(&self) -> bool {
+        self.loaded
+            .is_some_and(|loaded| loaded.elapsed() < PACK_TTL)
     }
-    fn load(&mut self, runtime: &mut Runtime, pack_mode: bool) -> bool {
-        if self.pending.is_some() || self.error.is_some() || self.fresh(pack_mode) {
+    fn load(&mut self, runtime: &mut Runtime) -> bool {
+        if self.pending.is_some() || self.error.is_some() || self.fresh() {
             return false;
         }
         self.loaded = None;
@@ -365,45 +363,28 @@ impl CategoryCache {
             };
             let result = (|| {
                 let (msisdn, token) = snapshot()?;
-                if pack_mode {
-                    if let Some(cached) =
-                        super::load_cached_plans(&msisdn, super::PLAN_SEARCH_CACHE_TTL_SECS)
-                    {
-                        return completion::packs_from_catalog(&cached)
-                            .map(|values| Loaded { values });
-                    }
-                    let on_progress = |completed, total, _: &str| {
-                        let _ = sender.send(CacheEvent::Progress { completed, total });
-                    };
-                    let catalog = match client.category_plans_all(&msisdn, &token, on_progress) {
-                        Err(Error::Api {
-                            status: 401, code, ..
-                        }) if code == "LGN2001" => {
-                            rotate_once()?;
-                            let (msisdn, token) = snapshot()?;
-                            client
-                                .category_plans_all(&msisdn, &token, on_progress)
-                                .map_err(|error| error.to_string())?
-                        }
-                        response => response.map_err(|error| error.to_string())?,
-                    };
-                    super::save_cached_plans(&msisdn, &catalog);
-                    completion::packs_from_catalog(&catalog).map(|values| Loaded { values })
-                } else {
-                    let response = match client.categories(&msisdn, &token) {
-                        Err(Error::Api {
-                            status: 401, code, ..
-                        }) if code == "LGN2001" => {
-                            rotate_once()?;
-                            let (msisdn, token) = snapshot()?;
-                            client
-                                .categories(&msisdn, &token)
-                                .map_err(|error| error.to_string())?
-                        }
-                        response => response.map_err(|error| error.to_string())?,
-                    };
-                    completion::categories(&response).map(|values| Loaded { values })
+                if let Some(cached) =
+                    super::load_cached_plans(&msisdn, super::PLAN_SEARCH_CACHE_TTL_SECS)
+                {
+                    return completion::packs_from_catalog(&cached).map(|values| Loaded { values });
                 }
+                let on_progress = |completed, total, _: &str| {
+                    let _ = sender.send(CacheEvent::Progress { completed, total });
+                };
+                let catalog = match client.category_plans_all(&msisdn, &token, on_progress) {
+                    Err(Error::Api {
+                        status: 401, code, ..
+                    }) if code == "LGN2001" => {
+                        rotate_once()?;
+                        let (msisdn, token) = snapshot()?;
+                        client
+                            .category_plans_all(&msisdn, &token, on_progress)
+                            .map_err(|error| error.to_string())?
+                    }
+                    response => response.map_err(|error| error.to_string())?,
+                };
+                super::save_cached_plans(&msisdn, &catalog);
+                completion::packs_from_catalog(&catalog).map(|values| Loaded { values })
             })();
             let _ = sender.send(CacheEvent::Finished(result));
         });
@@ -1404,12 +1385,10 @@ fn next_boundary(input: &str, cursor: usize) -> usize {
 }
 
 impl Editor {
-    fn completion(&self, completer: &Completer, categories: &[Suggestion]) -> Completion {
-        let mut completion =
-            completer.complete(&self.input, self.cursor, self.explicit, categories);
+    fn completion(&self, completer: &Completer) -> Completion {
+        let mut completion = completer.complete(&self.input, self.cursor, self.explicit);
         if self.dismissed || self.all_selected {
             completion.suggestions.clear();
-            completion.needs_categories = false;
             completion.needs_packs = false;
         }
         completion
@@ -1431,13 +1410,6 @@ impl Editor {
         self.input
             .replace_range(completion.replace.clone(), &item.value);
         self.cursor = completion.replace.start + item.value.len();
-        if let Some(category) = item.subscription_category
-            && self.input.contains("subscribe")
-        {
-            let option = format!(" --category {category}");
-            self.input.insert_str(self.cursor, &option);
-            self.cursor += option.len();
-        }
         let directory = item.description == "Directory";
         if item.append_space && !self.input[self.cursor..].starts_with(char::is_whitespace) {
             self.input.insert(self.cursor, ' ');
@@ -1781,14 +1753,14 @@ fn dropdown(
     columns: usize,
     available_rows: usize,
 ) -> Vec<String> {
-    if (completion.suggestions.is_empty() && !completion.needs_categories)
+    if (completion.suggestions.is_empty() && !completion.needs_packs)
         || available_rows < 3
         || columns < 12
     {
         return Vec::new();
     }
     let selected = selected.min(completion.suggestions.len().saturating_sub(1));
-    let slots = if completion.needs_categories {
+    let slots = if completion.needs_packs {
         10.min(available_rows.saturating_sub(2))
     } else {
         completion
@@ -1811,7 +1783,7 @@ fn dropdown(
         .map(|item| width(&item.description))
         .max()
         .unwrap_or(0);
-    let desired = if completion.needs_categories {
+    let desired = if completion.needs_packs {
         64
     } else {
         (label_width + description_width + 7).max(20)
@@ -1844,13 +1816,9 @@ fn dropdown(
     let wrapped_notice: Vec<String> = if completion.suggestions.is_empty() {
         wrap_notice(
             completion
-                .category_status
+                .pack_status
                 .as_deref()
-                .unwrap_or(if completion.needs_packs {
-                    "No matching packs."
-                } else {
-                    "No matching categories."
-                }),
+                .unwrap_or("No matching packs."),
             inner.saturating_sub(2),
         )
     } else {
@@ -1966,7 +1934,7 @@ fn dropdown(
             paint(BORDER, "│")
         ));
     }
-    let footer = if (completion.needs_categories || shown < completion.suggestions.len())
+    let footer = if (completion.needs_packs || shown < completion.suggestions.len())
         && !completion.suggestions.is_empty()
     {
         clipped(
@@ -2006,7 +1974,7 @@ fn apply_reserved_rows(rows: &mut Vec<String>, reserved: &mut usize, max_rows: u
 fn draw(
     editor: &Editor,
     completion: &Completion,
-    cache: &CategoryCache,
+    packs: &PackCache,
     transcript: &Transcript,
     reserved: &mut usize,
 ) -> io::Result<()> {
@@ -2029,19 +1997,14 @@ fn draw(
         }
     }
     let mut panel = completion.clone();
-    if panel.needs_categories || panel.needs_packs {
-        panel.needs_categories = true;
-        panel.category_status = if cache.pending.is_some() {
-            Some(if panel.needs_packs {
-                cache.progress.map_or_else(
-                    || "Loading packs…".to_owned(),
-                    |(completed, total)| format!("Loading packs · {completed}/{total} categories"),
-                )
-            } else {
-                "Loading categories…".to_owned()
-            })
+    if panel.needs_packs {
+        panel.pack_status = if packs.pending.is_some() {
+            Some(packs.progress.map_or_else(
+                || "Loading packs…".to_owned(),
+                |(completed, total)| format!("Loading packs · {completed}/{total} categories"),
+            ))
         } else {
-            cache.error.clone()
+            packs.error.clone()
         };
     }
     if let Some(message) = &editor.message {
@@ -2224,40 +2187,21 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
     transcript.push_str(&banner());
     let mut editor = Editor::default();
     let completer = Completer::new();
-    let mut categories = CategoryCache::default();
-    let mut packs = CategoryCache::default();
+    let mut packs = PackCache::default();
     let mut reserved = 0usize;
     let mut dirty = true;
     let mut smooth_scroll = SmoothScroll::default();
     loop {
-        dirty |= categories.poll();
         dirty |= packs.poll();
-        let mut completion = editor.completion(&completer, &categories.values);
+        let mut completion = editor.completion(&completer);
         if completion.needs_packs {
-            dirty |= packs.load(runtime, true);
-            completion.suggestions = completion::pack_suggestions(
-                &packs.values,
-                &completion.pack_query,
-                completion.pack_category,
-            );
-        }
-        if completion.needs_categories {
-            dirty |= categories.load(runtime, false);
+            dirty |= packs.load(runtime);
+            completion.suggestions =
+                completion::pack_suggestions(&packs.values, &completion.pack_query);
         }
         dirty |= step_prompt_scroll(&mut transcript, &mut smooth_scroll, Instant::now());
         if dirty {
-            draw(
-                &editor,
-                &completion,
-                if completion.needs_packs {
-                    &packs
-                } else {
-                    &categories
-                },
-                &transcript,
-                &mut reserved,
-            )
-            .map_err(fail)?;
+            draw(&editor, &completion, &packs, &transcript, &mut reserved).map_err(fail)?;
             dirty = false;
         }
         let wait = smooth_scroll.next_wait(Instant::now());
@@ -2308,9 +2252,6 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
                     smooth_scroll.reset();
                     transcript.scroll = 0;
                     dirty = true;
-                    if categories.error.is_some() && suggestion_shortcut(key) {
-                        categories.invalidate();
-                    }
                     if packs.error.is_some() && suggestion_shortcut(key) {
                         packs.invalidate();
                     }
@@ -2426,10 +2367,7 @@ pub(super) fn run(runtime: &mut Runtime, json: bool) -> Result<()> {
                         "Please exit and restart interactive mode to use the new version.\n",
                     );
                 }
-                if invalidate && (scripted || succeeded) {
-                    categories.invalidate();
-                    packs.invalidate();
-                } else if is_subscribe && succeeded {
+                if (invalidate && (scripted || succeeded)) || (is_subscribe && succeeded) {
                     packs.invalidate();
                 }
             }

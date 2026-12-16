@@ -1,20 +1,8 @@
 use super::*;
 use serde_json::json;
 
-/// Test helper that fetches catalogs and merges overlapping memberships by pack ID.
-fn unique_packs(
-    response: &serde_json::Value,
-    mut fetch: impl FnMut(u64) -> std::result::Result<serde_json::Value, String>,
-) -> std::result::Result<Vec<Suggestion>, String> {
-    let fetched = supported_category_ids(response)?
-        .into_iter()
-        .map(|category| fetch(category).map(|response| (category, response)))
-        .collect::<Result<Vec<_>, _>>()?;
-    merge_fetched_packs(fetched)
-}
-
 fn options(input: &str, explicit: bool) -> Completion {
-    Completer::new().complete(input, input.len(), explicit, &[])
+    Completer::new().complete(input, input.len(), explicit)
 }
 fn values(completion: &Completion) -> Vec<&str> {
     completion
@@ -55,11 +43,6 @@ fn suggestions_follow_subcommands_and_global_options_without_invalid_reordering(
             .suggestions
             .is_empty()
     );
-    assert!(
-        options("plans --category 66 s", false)
-            .suggestions
-            .is_empty()
-    );
     assert!(options("-- game sp", false).suggestions.is_empty());
     assert!(options("invalid game sp", false).suggestions.is_empty());
 }
@@ -67,11 +50,8 @@ fn suggestions_follow_subcommands_and_global_options_without_invalid_reordering(
 #[test]
 fn flags_prioritize_action_options_and_hide_flags_already_used() {
     let result = options("plans --", false);
-    assert_eq!(
-        values(&result),
-        ["--category", "--sort", "--refresh", "--json", "--help"]
-    );
-    assert_eq!(result.suggestions[0].description, "Plan category ID");
+    assert_eq!(values(&result), ["--sort", "--refresh", "--json", "--help"]);
+    assert_eq!(result.suggestions[0].description, "Sort by a column");
     let result = options("login 9812345678 --verify --", false);
     assert!(!values(&result).contains(&"--verify"));
     assert!(values(&result).contains(&"--help"));
@@ -177,26 +157,9 @@ fn variadic_task_ids_do_not_offer_all_after_an_id_or_more_after_all() {
 }
 
 #[test]
-fn categories_come_from_api_tags_and_include_names_and_group_descriptions() {
-    let response = json!({"tags":[
-        {"id":50,"name":"Data","categories":[{"displayName":"GSM DATA"}]},
-        {"id":"60","name":"Voice","categories":[{"displayName":"GSM VOICE"}]},
-        {"id":"invalid","name":"Skip"}
-    ]});
-    let categories = categories(&response).unwrap();
-    assert_eq!(categories.len(), 2);
-    let result = Completer::new().complete("plans --category ", 17, true, &categories);
-    assert_eq!(values(&result), ["50", "60"]);
-    assert_eq!(result.suggestions[0].description, "Data · GSM DATA");
-    assert!(result.needs_categories);
-    assert!(super::categories(&json!({})).is_err());
-    assert!(!options("status --category ", false).needs_categories);
-}
-
-#[test]
 fn cursor_completion_replaces_whole_current_word_including_suffix() {
     let input = "game spxxxxx --count 1";
-    let result = Completer::new().complete(input, 7, false, &[]);
+    let result = Completer::new().complete(input, 7, false);
     assert_eq!(values(&result), ["spin"]);
     assert_eq!(&input[result.replace], "spxxxxx");
 }
@@ -265,12 +228,10 @@ fn argument_and_option_slots_stay_quiet_until_typing_or_explicit_request() {
         "script run ",
         "game spin --count ",
         "plans --sort ",
-        "plans --category ",
         "balance ",
     ] {
         let result = options(input, false);
         assert!(result.suggestions.is_empty(), "{input}");
-        assert!(!result.needs_categories, "{input}");
     }
     assert!(options("sms send-free ", false).hint.is_some());
     assert_eq!(values(&options("sms send-free ", true)), ["--help"]);
@@ -278,30 +239,22 @@ fn argument_and_option_slots_stay_quiet_until_typing_or_explicit_request() {
 }
 
 #[test]
-fn subscribe_catalog_merges_pack_ids_and_preserves_category_membership() {
-    let response = json!({"tags":[
-        {"id":50,"categories":[{"name":"GSM_SMS"}]},
-        {"id":61,"categories":[{"name":"GSM_VOICE"}]},
-        {"id":66,"categories":[{"name":"GSM_DATA"}]},
-        {"id":29,"categories":[{"name":"GSM_ROAMING"}]}
-    ]});
-    let mut fetched = vec![];
-    let packs = unique_packs(&response, |category| {
-        fetched.push(category);
-        Ok(json!({"availablePackages": if category == 50 { vec![json!({"id":"984","ncellName":"SMS pack"})] } else { vec![json!({"id":"856","ncellName":"Voice pack"})] }}))
-    }).unwrap();
-    assert_eq!(fetched, [50, 61, 66]);
-    assert_eq!(packs.len(), 2);
-    let sms = pack_suggestions(&packs, "SMS", None);
-    assert_eq!(sms[0].value, "984");
-    assert_eq!(sms[0].subscription_category, Some(50));
-    assert_eq!(
-        pack_suggestions(&packs, "856", None)[0].subscription_category,
-        None
-    );
-    assert_eq!(pack_suggestions(&packs, "", Some(50)).len(), 1);
-    assert!(pack_suggestions(&packs, "856", Some(50)).is_empty());
-    assert!(unique_packs(&response, |_| Err("fetch failed".into())).is_err());
+fn subscribe_catalog_lists_unique_packs_including_best_offers() {
+    let catalog = json!({
+        "availablePackages": [
+            {"id":"984","ncellName":"SMS pack","productOfferingPrice":{"price":"15.00"}},
+            {"id":"856","ncellName":"Voice pack","productOfferingPrice":{"price":"25.00"}},
+            {"id":"856","ncellName":"Duplicate pack"}
+        ],
+        "bestOffers": [
+            {"id":"13","ncellName":"Best voice offer","productOfferingPrice":{"price":"30.00"}}
+        ]
+    });
+    let packs = packs_from_catalog(&catalog).unwrap();
+    assert_eq!(packs.len(), 3);
+    assert_eq!(pack_suggestions(&packs, "SMS")[0].value, "984");
+    assert_eq!(pack_suggestions(&packs, "Best")[0].value, "13");
+    assert!(packs_from_catalog(&json!({})).is_err());
     let request = options("plans subscribe ", true);
     assert!(request.needs_packs);
     assert!(!options("plans subscribe ", false).needs_packs);
@@ -336,7 +289,6 @@ fn new_commands_and_enum_options_complete_without_plan_pack_crosstalk() {
         ["price", "validity", "name"]
     );
     let saapati_cat = options("saapati apply 40 --category ", true);
-    assert!(!saapati_cat.needs_categories);
     assert_eq!(values(&saapati_cat), ["balance", "data", "voice", "sms"]);
     assert!(!options("gift send 9812345678 ", true).needs_packs);
     assert!(options("gift send 9812345678 ", false).hint.is_some());

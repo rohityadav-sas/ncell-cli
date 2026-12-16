@@ -22,9 +22,6 @@ mod game_math;
 mod game_ranks;
 mod game_runner;
 
-/// Default data catalog used by both CLI arguments and API requests.
-pub const DEFAULT_PLAN_CATEGORY: u64 = 66;
-
 /// App version string sent to Ncell (mimics the Android app).
 pub const APP_VERSION: &str = "8.4.0.0";
 
@@ -40,7 +37,7 @@ pub const LOYALTY_BASE_URL: &str = "https://loyalty.ncell.com.np";
 /// Default tokens charged per game entry when bootstrap `costs` is absent.
 pub const GAME_TOKEN_COST: u64 = 15;
 
-/// How long category and game-session caches are trusted.
+/// How long config and game-session caches are trusted.
 pub const CATEGORY_TTL_SECS: u64 = 600;
 
 const GAME_BASE_URL: &str = "https://sajeeb.com.np/ncellapp/checkin";

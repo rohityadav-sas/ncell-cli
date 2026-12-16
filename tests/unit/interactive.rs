@@ -14,7 +14,7 @@ fn editor(input: &str) -> Editor {
     }
 }
 fn completion(editor: &Editor) -> Completion {
-    editor.completion(&Completer::new(), &[])
+    editor.completion(&Completer::new())
 }
 
 #[test]
@@ -55,7 +55,7 @@ fn enter_submits_an_exact_sort_completion_instead_of_reaccepting_forever() {
 
 #[test]
 fn clear_empties_the_screen_without_executing() {
-    let root = Completer::new().complete("", 0, true, &[]);
+    let root = Completer::new().complete("", 0, true);
     assert!(root.suggestions.iter().any(|item| item.value == "clear"));
     assert!(!root.suggestions.iter().any(|item| item.value == "cls"));
     for input in ["clear", "cls", "ncell cls"] {
@@ -208,7 +208,7 @@ fn unicode_viewport_and_dropdown_fit_terminal_cells_and_align_descriptions() {
     let (offset, displayed) = viewport(&editor.input, editor.cursor, 12);
     assert!(editor.input.is_char_boundary(offset));
     assert!(width(&displayed) <= 12);
-    let result = Completer::new().complete("", 0, true, &[]);
+    let result = Completer::new().complete("", 0, true);
     for columns in [12, 20, 40, 80] {
         let rows = dropdown(&result, 4, "", 0, columns, 8);
         assert!(rows.len() <= 8);
@@ -220,7 +220,7 @@ fn unicode_viewport_and_dropdown_fit_terminal_cells_and_align_descriptions() {
             );
         }
     }
-    let result = Completer::new().complete("game sp", 7, false, &[]);
+    let result = Completer::new().complete("game sp", 7, false);
     let rows = dropdown(&result, 0, "game sp", 0, 79, 24);
     assert!(strip_ansi(&rows[0]).starts_with(&" ".repeat(9)));
 }
@@ -264,9 +264,9 @@ fn production_banner_has_single_line_shortcuts_and_no_preview_status() {
 #[test]
 fn cache_invalidation_discards_values_failures_and_inflight_receiver() {
     let (sender, receiver) = mpsc::channel();
-    let mut cache = CategoryCache {
+    let mut cache = PackCache {
         pending: Some(receiver),
-        ..CategoryCache::default()
+        ..PackCache::default()
     };
     sender
         .send(CacheEvent::Finished(Ok(Loaded { values: vec![] })))
@@ -292,17 +292,20 @@ fn acceptance_only_reopens_subcommands_not_arguments_or_option_values() {
 }
 
 #[test]
-fn category_loading_and_results_keep_the_same_panel_geometry() {
-    let input = "plans --category ";
+fn pack_loading_and_results_keep_the_same_panel_geometry() {
+    let input = "plans subscribe ";
     let completer = Completer::new();
-    let mut loading = completer.complete(input, input.len(), true, &[]);
-    loading.category_status = Some("Loading categories…".into());
-    let tags = super::completion::categories(&serde_json::json!({"tags":[
-        {"id":50,"name":"SMS","categories":[]},
-        {"id":66,"name":"Data and voice packs with a longer description","categories":[]}
+    let mut loading = completer.complete(input, input.len(), true);
+    loading.suggestions.clear();
+    loading.pack_status = Some("Loading packs…".into());
+    let packs = super::completion::packs_from_catalog(&serde_json::json!({"availablePackages":[
+        {"id":50,"ncellName":"SMS","productOfferingPrice":{"price":"15.00"}},
+        {"id":66,"ncellName":"Data and voice pack with a longer description","productOfferingPrice":{"price":"289.00"}}
     ]}))
     .unwrap();
-    let loaded = completer.complete(input, input.len(), true, &tags);
+    let mut loaded = loading.clone();
+    loaded.pack_status = None;
+    loaded.suggestions = super::completion::pack_suggestions(&packs, "");
     for (columns, available) in [(80, 12), (40, 8), (24, 5)] {
         let before = dropdown(&loading, 0, input, 0, columns, available);
         let after = dropdown(&loaded, 1, input, 0, columns, available);
@@ -327,15 +330,21 @@ fn category_loading_and_results_keep_the_same_panel_geometry() {
     assert!(
         dropdown(&loading, 0, input, 0, 80, 12)
             .iter()
-            .any(|row| row.contains("Loading categories…"))
+            .any(|row| row.contains("Loading packs…"))
     );
 }
 
 #[test]
-fn category_footer_reports_total_and_scrolled_range() {
-    let input = "plans --category ";
-    let tags = super::completion::categories(&serde_json::json!({"tags": (1..=20).map(|id|serde_json::json!({"id":id,"name":"Category"})).collect::<Vec<_>>()})).unwrap();
-    let result = Completer::new().complete(input, input.len(), true, &tags);
+fn pack_footer_reports_total_and_scrolled_range() {
+    let input = "plans subscribe ";
+    let packs = super::completion::packs_from_catalog(&serde_json::json!({
+        "availablePackages": (1..=20)
+            .map(|id| serde_json::json!({"id":id,"ncellName":"Pack"}))
+            .collect::<Vec<_>>()
+    }))
+    .unwrap();
+    let mut result = Completer::new().complete(input, input.len(), true);
+    result.suggestions = super::completion::pack_suggestions(&packs, "");
     assert!(
         strip_ansi(dropdown(&result, 0, input, 0, 80, 12).last().unwrap()).contains("1–10 of 20")
     );
@@ -345,43 +354,32 @@ fn category_footer_reports_total_and_scrolled_range() {
 }
 
 #[test]
-fn pack_cache_expires_after_five_minutes_and_acceptance_routes_sms_catalog() {
-    let cache = CategoryCache {
+fn pack_cache_expires_after_five_minutes_and_accepts_plan_directly() {
+    let cache = PackCache {
         loaded: Some(Instant::now() - Duration::from_secs(301)),
-        ..CategoryCache::default()
+        ..PackCache::default()
     };
-    assert!(!cache.fresh(true));
-    assert!(cache.fresh(false));
-    let input = "plans subscribe 984";
-    let tags = serde_json::json!({"tags":[{"id":50,"categories":[{"name":"GSM_SMS"}]}]});
-    let packs = super::completion::merge_fetched_packs(
-        super::completion::supported_category_ids(&tags)
-            .unwrap()
-            .into_iter()
-            .map(|category| {
-                Ok::<_, String>((
-                    category,
-                    serde_json::json!({"availablePackages":[{"id":"984","ncellName":"SMS pack"}]}),
-                ))
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .unwrap(),
-    )
+    assert!(!cache.fresh());
+    let input = "plans subscribe 98";
+    let packs = super::completion::packs_from_catalog(&serde_json::json!({
+        "availablePackages":[{"id":"984","ncellName":"SMS pack"}]
+    }))
     .unwrap();
     let mut editor = self::editor(input);
     let mut choices = completion(&editor);
-    choices.suggestions = super::completion::pack_suggestions(&packs, "984", None);
+    choices.suggestions = super::completion::pack_suggestions(&packs, "98");
     assert_eq!(editor.key(key(KeyCode::Enter), &choices), Action::Continue);
-    assert_eq!(editor.input, "plans subscribe 984 --category 50 ");
+    assert_eq!(editor.input, "plans subscribe 984 ");
+    assert_eq!(
+        editor.key(key(KeyCode::Enter), &completion(&editor)),
+        Action::Submit
+    );
     let parsed =
         parse_line(&editor.input).unwrap_or_else(|_| panic!("Invalid accepted subscription"));
     assert!(matches!(
         parsed.0.command,
         Some(Command::Plans {
-            action: Some(super::super::PlanCommand::Subscribe {
-                category: Some(50),
-                ..
-            }),
+            action: Some(super::super::PlanCommand::Subscribe { .. }),
             ..
         })
     ));
@@ -537,7 +535,7 @@ fn new_command_and_option_descriptions_fit_without_clipping_at_80_columns() {
         "rewardz history ",
         "rewardz expiring ",
     ] {
-        let result = completer.complete(input, input.len(), true, &[]);
+        let result = completer.complete(input, input.len(), true);
         let rendered = dropdown(&result, 0, input, 0, 80, 24)
             .into_iter()
             .map(|line| strip_ansi(&line))
@@ -628,7 +626,7 @@ fn transcript_wraps_long_output_and_preserves_ansi_without_clipping() {
 #[test]
 fn reserved_rows_stay_steady_across_filtering_and_command_submission() {
     let completer = Completer::new();
-    let root = completer.complete("", 0, true, &[]);
+    let root = completer.complete("", 0, true);
     let mut reserved = 0;
 
     // Opening root completion expands the reserved area to hold the full popup.
@@ -640,7 +638,7 @@ fn reserved_rows_stay_steady_across_filtering_and_command_submission() {
     assert_eq!(rows.len(), root_height);
 
     // Narrowing while typing "re" keeps the same reserved block so the prompt stays put.
-    let filtered = completer.complete("re", 2, false, &[]);
+    let filtered = completer.complete("re", 2, false);
     let mut rows = dropdown(&filtered, 0, "re", 0, 90, 40);
     assert!(rows.len() < root_height);
     apply_reserved_rows(&mut rows, &mut reserved, 43);

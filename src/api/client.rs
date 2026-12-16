@@ -9,9 +9,6 @@ pub struct Client {
     http: reqwest::blocking::Client,
     base_url: String,
     loyalty_base_url: String,
-    pub(super) categories_cache: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Value)>>,
-    >,
     pub(super) config_cache: std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Value)>>,
     >,
@@ -38,7 +35,6 @@ impl Client {
             http,
             base_url: base_url.trim_end_matches('/').into(),
             loyalty_base_url: loyalty_base_url.trim_end_matches('/').into(),
-            categories_cache: Default::default(),
             config_cache: Default::default(),
         })
     }

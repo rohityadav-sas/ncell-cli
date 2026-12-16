@@ -150,19 +150,16 @@ fn profile_status_labels_match_captures_and_preserve_unknown_codes() {
 fn resource_actions_are_scoped_and_options_stay_with_their_action() {
     for command in [
         vec!["plans"],
-        vec!["plans", "--category", "50"],
         vec!["plans", "1256"],
         vec!["docs"],
         vec![
             "plans",
             "search",
             "SMS",
-            "--category",
-            "50",
             "--sort",
             "validity:desc,price:asc",
         ],
-        vec!["plans", "subscribe", "984", "--category", "50"],
+        vec!["plans", "subscribe", "984"],
         vec!["sms", "send-free", "9812345678", "Hello"],
     ] {
         assert!(Args::try_parse_from(std::iter::once("ncell").chain(command)).is_ok());
@@ -172,6 +169,9 @@ fn resource_actions_are_scoped_and_options_stay_with_their_action() {
         vec!["search", "SMS"],
         vec!["subscribe", "984"],
         vec!["send-free-sms", "9812345678", "Hello"],
+        vec!["plans", "--category", "50"],
+        vec!["plans", "search", "SMS", "--category", "50"],
+        vec!["plans", "subscribe", "984", "--category", "50"],
         vec!["plans", "subscribe"],
         vec!["sms"],
         vec!["plans", "--category", "50", "search", "SMS"],
@@ -288,7 +288,7 @@ fn json_is_available_on_every_command() {
         vec!["logout"],
         vec!["balance"],
         vec!["profile"],
-        vec!["plans", "search", "Super", "--category", "66"],
+        vec!["plans", "search", "Super"],
         vec!["plans"],
         vec!["sms", "send-free", "9812345678", "Hello"],
         vec!["plans", "1256"],

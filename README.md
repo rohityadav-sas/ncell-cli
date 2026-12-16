@@ -87,4 +87,4 @@ ID      Plan                             Price    Validity
 ncell
 ```
 
-Live dropdown completion, argument hints, script files and plan categories are available without shell setup. Commands execute against your saved account. See the [interactive guide](https://rohityadav-sas.github.io/ncell-cli/#interactive).
+Live dropdown completion, argument hints, script files and pack suggestions are available without shell setup. Commands execute against your saved account. See the [interactive guide](https://rohityadav-sas.github.io/ncell-cli/#interactive).

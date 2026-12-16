@@ -1,4 +1,4 @@
-use super::{APP_VERSION, CATEGORY_TTL_SECS, Client, GAME_CLIENT_ID, models::request_header};
+use super::{APP_VERSION, Client, GAME_CLIENT_ID, models::request_header};
 use crate::error::{Error, Result};
 use serde_json::{Value, json};
 
@@ -111,110 +111,10 @@ impl Client {
         }
     }
 
-    pub fn categories(&self, msisdn: &str, token: &str) -> Result<Value> {
-        let cache = self.categories_cache.lock().map_err(|_| Error::Storage)?;
-        if let Some((created, entry)) = cache.get(msisdn)
-            && created.elapsed() < std::time::Duration::from_secs(CATEGORY_TTL_SECS)
-        {
-            return Ok(entry.clone());
-        }
-        // Release the mutex before the slow request, then re-lock only to store.
-        drop(cache);
-        let header = request_header(msisdn, "N/A");
-        let response = self.post(
-            "/v1.0/product-catalog/tags",
-            &json!({"requestHeader": header}),
-            Some(token),
-        )?;
-        if !response["tags"].is_array() {
-            return Err(Error::InvalidResponse);
-        }
-        self.categories_cache
-            .lock()
-            .map_err(|_| Error::Storage)?
-            .insert(
-                msisdn.to_owned(),
-                (std::time::Instant::now(), response.clone()),
-            );
-        Ok(response)
-    }
-
-    /// Category IDs arrive as numbers from some endpoints and as strings from
-    /// others; accept both so a string ID never reports "unknown category".
-    fn category_id_matches(value: &Value, category: u64) -> bool {
-        value.as_u64().is_some_and(|id| id == category)
-            || value
-                .as_str()
-                .is_some_and(|id| id.parse::<u64>().is_ok_and(|parsed| parsed == category))
-    }
-
     fn parse_category_id(value: &Value) -> Option<u64> {
         value
             .as_u64()
             .or_else(|| value.as_str().and_then(|id| id.parse::<u64>().ok()))
-    }
-
-    fn catalog_for_categories(categories: &[Value]) -> Option<&'static str> {
-        [
-            ("GSM_DATA", "data"),
-            ("GSM_VOICE", "voice"),
-            ("GSM_SMS", "sms"),
-        ]
-        .into_iter()
-        .find(|(name, _)| categories.iter().any(|c| c["name"] == *name))
-        .map(|(_, catalog)| catalog)
-    }
-
-    fn search_plans_in_catalog(
-        &self,
-        msisdn: &str,
-        token: &str,
-        category: u64,
-        catalog: &str,
-        keyword: &str,
-    ) -> Result<Value> {
-        let mut body = json!({
-            "msisdn": msisdn,
-            "languageCode": "1",
-            "tagId": category,
-            "sortby": {"name": "price", "isDescending": false},
-            "requestHeader": request_header(msisdn, "SHOP"),
-        });
-        if !keyword.is_empty() {
-            body["keyword"] = keyword.into();
-        }
-        let response = self.post(
-            &format!("/v1.0/product/{catalog}-plans"),
-            &body,
-            Some(token),
-        )?;
-        if !response["availablePackages"].is_array() {
-            return Err(Error::InvalidResponse);
-        }
-        Ok(response)
-    }
-
-    pub fn search_plans(
-        &self,
-        msisdn: &str,
-        token: &str,
-        category: u64,
-        keyword: &str,
-    ) -> Result<Value> {
-        let catalog = if category == super::DEFAULT_PLAN_CATEGORY {
-            "data"
-        } else {
-            let tags = self.categories(msisdn, token)?;
-            let tags = tags["tags"].as_array().ok_or(Error::InvalidResponse)?;
-            let categories = tags
-                .iter()
-                .find(|t| Self::category_id_matches(&t["id"], category))
-                .and_then(|t| t["categories"].as_array())
-                .ok_or(Error::InvalidInput("Unknown category ID"))?;
-            Self::catalog_for_categories(categories)
-                .ok_or(Error::InvalidInput("Unsupported category type"))?
-        };
-        self.search_plans_in_catalog(msisdn, token, category, catalog, keyword)
     }
 
     pub fn query_categories(&self, msisdn: &str, token: &str) -> Result<Value> {
