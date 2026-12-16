@@ -4,7 +4,7 @@ Auto-subscribe to Ncell plan `1225` (`FREE 100MB_NcellApp`) at **`00:00:01` Kath
 
 ## Setup
 
-**Requirements:** Python 3 and [`gh` CLI](https://cli.github.com/) (used so `setup.py` can encrypt and upload your `NCELL_SESSION` secret to GitHub Actions without third-party Python packages).
+**Requirements:** Python 3 only (uses built-in standard library — no `gh` CLI or extra packages required).
 
 ### 1. Fork the repository
 Fork [`rohityadav-sas/ncell-cli`](https://github.com/rohityadav-sas/ncell-cli) on GitHub, then open your fork's **Actions** tab and click **I understand my workflows, go ahead and enable them**.
@@ -20,16 +20,15 @@ python automation/setup.py
 
 ### 3. Follow the guided prompts to finish
 `setup.py` handles everything interactively and tells you each next click:
-1. Detects your fork and checks that GitHub Actions is ready.
-2. Logs into Ncell with your mobile number + SMS OTP in Python (keeping any local `ncell` CLI session separate) and stores the `NCELL_SESSION` secret on your fork.
-3. Triggers and streams a live `dry_run=true` verification run on GitHub Actions.
-4. Guides you to create a GitHub Fine-Grained PAT (`Actions: Read and write` scoped only to your fork), asks you to paste that token, and generates your ready-to-import `curl` command.
-5. Open **[cron-job.org](https://cron-job.org)** → **Create cronjob** → **Import from cURL**, paste the command `setup.py` crafted, set the daily schedule to **`23:55` (`Asia/Kathmandu`)** (or `10 18 * * *` `UTC`), and click **Create**.
+1. Guides you to create one Fine-Grained GitHub PAT (`Actions: Read and write` + `Secrets: Read and write` scoped only to your fork) and asks you to paste it once.
+2. Logs into Ncell with your mobile number + SMS OTP in Python (keeping any local `ncell` CLI session separate), encrypts `NCELL_SESSION` with LibSodium sealed-box encryption in pure Python, and uploads it to your fork via GitHub's REST API.
+3. Triggers and watches a live `dry_run=true` verification run on GitHub Actions.
+4. Generates your ready-to-import `curl` command using that PAT. Open **[cron-job.org](https://cron-job.org)** → **Create cronjob** → **Import from cURL**, paste it, set the daily schedule to **`23:55` (`Asia/Kathmandu`)** (or `10 18 * * *` `UTC`), and click **Create**.
 
 ---
 
 ## Manual / Browser-Only Alternative
-If you prefer not to install `gh` CLI:
+If you prefer not to run Python locally:
 1. Fork this repository and click **Enable workflows** under the **Actions** tab.
 2. Go to **Settings → Secrets and variables → Actions → New repository secret**, create `NCELL_SESSION`, and paste the JSON from `~/.config/ncell-cli/session.json` (`%APPDATA%\ncell-cli\session.json` on Windows).
 3. Under **Actions → Midnight subscribe → Run workflow**, run once with `immediate=true` and `dry_run=true`.

@@ -1,35 +1,45 @@
 #!/usr/bin/env python3
-"""Guided setup for GitHub Actions midnight subscribe on your fork.
+"""Zero-dependency guided setup for GitHub Actions midnight subscribe.
 
-Requires no `ncell` binary install:
-1. Verifies your manually forked GitHub repository and `gh` authentication.
-2. Enables GitHub Actions on the fork if needed.
-3. Performs SMS OTP login directly in Python (or optionally reuses local `session.json`).
-4. Uploads `NCELL_SESSION` secret, runs a live `dry_run=true` verification,
-   and asks for your fine-grained PAT to craft the `cron-job.org` cURL command.
+Uses Python 3's standard library only (no `gh` CLI, no external pip packages):
+1. Accepts one Fine-Grained GitHub PAT (`Actions` + `Secrets` Read and write) and detects your fork.
+2. Logs into Ncell via SMS OTP in Python (or optionally reuses local `session.json`).
+3. Encrypts `NCELL_SESSION` using pure-Python LibSodium `crypto_box_seal` and uploads it via GitHub REST API.
+4. Triggers and watches a live `dry_run=true` verification run on GitHub Actions.
+5. Outputs a ready-to-import `curl` command for `cron-job.org` using that PAT.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 from datetime import datetime, timedelta, timezone
 import getpass
+import hashlib
 import http.client
 import json
 import os
 from pathlib import Path
-import shutil
+import re
+import struct
 import subprocess
 import sys
 import time
+import urllib.request
 import uuid
 
 UPSTREAM_REPO = "rohityadav-sas/ncell-cli"
+GITHUB_API_HOST = "api.github.com"
 NCELL_HOST = "sca.ncell.com.np"
 NCELL_API_BASE = "/adl/et/telco/selfcare/ncell/api"
 OTP_GENERATE_PATH = f"{NCELL_API_BASE}/v1.0/user/otp/generate"
 OTP_VALIDATE_PATH = f"{NCELL_API_BASE}/v1.0/user/otp/validate"
 WORKFLOW_FILE = "midnight-subscribe.yml"
+
+_CURVE25519_P = (1 << 255) - 19
+_CURVE25519_A24 = 121665
+_CURVE25519_BASE_U = (9).to_bytes(32, "little")
+_SALSA_SIGMA = (0x61707865, 0x3320646E, 0x79622D32, 0x6B206574)
 
 
 def default_session_path() -> Path:
@@ -89,18 +99,174 @@ def prompt(label: str, default: str = "") -> str:
     return value or default
 
 
-def run_text(cmd: list[str], stdin_data: str | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(
-        cmd,
-        input=stdin_data,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if check and proc.returncode != 0:
-        err = proc.stderr.strip() or proc.stdout.strip()
-        raise RuntimeError(f"{' '.join(cmd)} failed: {err}")
-    return proc
+# --- Pure-Python LibSodium crypto_box_seal (X25519 + BLAKE2b + XSalsa20-Poly1305) ---
+
+
+def _cswap(swap: int, x2: int, x3: int) -> tuple[int, int]:
+    mask = -swap
+    dummy = mask & (x2 ^ x3)
+    return x2 ^ dummy, x3 ^ dummy
+
+
+def _x25519(k_bytes: bytes, u_bytes: bytes) -> bytes:
+    k_list = bytearray(k_bytes)
+    k_list[0] &= 248
+    k_list[31] &= 127
+    k_list[31] |= 64
+    k = int.from_bytes(k_list, "little")
+
+    u_list = bytearray(u_bytes)
+    u_list[31] &= 127
+    u = int.from_bytes(u_list, "little") % _CURVE25519_P
+
+    x1 = u
+    x2, z2 = 1, 0
+    x3, z3 = u, 1
+    swap = 0
+
+    for t in range(254, -1, -1):
+        kt = (k >> t) & 1
+        swap ^= kt
+        x2, x3 = _cswap(swap, x2, x3)
+        z2, z3 = _cswap(swap, z2, z3)
+        swap = kt
+
+        a = (x2 + z2) % _CURVE25519_P
+        aa = (a * a) % _CURVE25519_P
+        b = (x2 - z2) % _CURVE25519_P
+        bb = (b * b) % _CURVE25519_P
+        e = (aa - bb) % _CURVE25519_P
+        c = (x3 + z3) % _CURVE25519_P
+        d = (x3 - z3) % _CURVE25519_P
+        da = (d * a) % _CURVE25519_P
+        cb = (c * b) % _CURVE25519_P
+        x3 = pow(da + cb, 2, _CURVE25519_P)
+        z3 = (x1 * pow(da - cb, 2, _CURVE25519_P)) % _CURVE25519_P
+        x2 = (aa * bb) % _CURVE25519_P
+        z2 = (e * (aa + _CURVE25519_A24 * e)) % _CURVE25519_P
+
+    x2, x3 = _cswap(swap, x2, x3)
+    z2, z3 = _cswap(swap, z2, z3)
+    return ((x2 * pow(z2, _CURVE25519_P - 2, _CURVE25519_P)) % _CURVE25519_P).to_bytes(32, "little")
+
+
+def _rotl32(val: int, bits: int) -> int:
+    return ((val << bits) & 0xFFFFFFFF) | (val >> (32 - bits))
+
+
+def _salsa20_core(state16: list[int]) -> list[int]:
+    x = list(state16)
+    for _ in range(10):
+        x[4] ^= _rotl32((x[0] + x[12]) & 0xFFFFFFFF, 7)
+        x[8] ^= _rotl32((x[4] + x[0]) & 0xFFFFFFFF, 9)
+        x[12] ^= _rotl32((x[8] + x[4]) & 0xFFFFFFFF, 13)
+        x[0] ^= _rotl32((x[12] + x[8]) & 0xFFFFFFFF, 18)
+
+        x[9] ^= _rotl32((x[5] + x[1]) & 0xFFFFFFFF, 7)
+        x[13] ^= _rotl32((x[9] + x[5]) & 0xFFFFFFFF, 9)
+        x[1] ^= _rotl32((x[13] + x[9]) & 0xFFFFFFFF, 13)
+        x[5] ^= _rotl32((x[1] + x[13]) & 0xFFFFFFFF, 18)
+
+        x[14] ^= _rotl32((x[10] + x[6]) & 0xFFFFFFFF, 7)
+        x[2] ^= _rotl32((x[14] + x[10]) & 0xFFFFFFFF, 9)
+        x[6] ^= _rotl32((x[2] + x[14]) & 0xFFFFFFFF, 13)
+        x[10] ^= _rotl32((x[6] + x[2]) & 0xFFFFFFFF, 18)
+
+        x[3] ^= _rotl32((x[15] + x[11]) & 0xFFFFFFFF, 7)
+        x[7] ^= _rotl32((x[3] + x[15]) & 0xFFFFFFFF, 9)
+        x[11] ^= _rotl32((x[7] + x[3]) & 0xFFFFFFFF, 13)
+        x[15] ^= _rotl32((x[11] + x[7]) & 0xFFFFFFFF, 18)
+
+        x[1] ^= _rotl32((x[0] + x[3]) & 0xFFFFFFFF, 7)
+        x[2] ^= _rotl32((x[1] + x[0]) & 0xFFFFFFFF, 9)
+        x[3] ^= _rotl32((x[2] + x[1]) & 0xFFFFFFFF, 13)
+        x[0] ^= _rotl32((x[3] + x[2]) & 0xFFFFFFFF, 18)
+
+        x[6] ^= _rotl32((x[5] + x[4]) & 0xFFFFFFFF, 7)
+        x[7] ^= _rotl32((x[6] + x[5]) & 0xFFFFFFFF, 9)
+        x[4] ^= _rotl32((x[7] + x[6]) & 0xFFFFFFFF, 13)
+        x[5] ^= _rotl32((x[4] + x[7]) & 0xFFFFFFFF, 18)
+
+        x[11] ^= _rotl32((x[10] + x[9]) & 0xFFFFFFFF, 7)
+        x[8] ^= _rotl32((x[11] + x[10]) & 0xFFFFFFFF, 9)
+        x[9] ^= _rotl32((x[8] + x[11]) & 0xFFFFFFFF, 13)
+        x[10] ^= _rotl32((x[9] + x[8]) & 0xFFFFFFFF, 18)
+
+        x[12] ^= _rotl32((x[15] + x[14]) & 0xFFFFFFFF, 7)
+        x[13] ^= _rotl32((x[12] + x[15]) & 0xFFFFFFFF, 9)
+        x[14] ^= _rotl32((x[13] + x[12]) & 0xFFFFFFFF, 13)
+        x[15] ^= _rotl32((x[14] + x[13]) & 0xFFFFFFFF, 18)
+    return x
+
+
+def _salsa_state(key32: bytes, nonce16: bytes) -> list[int]:
+    k = struct.unpack("<8I", key32)
+    n = struct.unpack("<4I", nonce16)
+    return [
+        _SALSA_SIGMA[0], k[0], k[1], k[2],
+        k[3], _SALSA_SIGMA[1], n[0], n[1],
+        n[2], n[3], _SALSA_SIGMA[2], k[4],
+        k[5], k[6], k[7], _SALSA_SIGMA[3],
+    ]
+
+
+def _hsalsa20(key32: bytes, nonce16: bytes) -> bytes:
+    x = _salsa20_core(_salsa_state(key32, nonce16))
+    return struct.pack("<8I", x[0], x[5], x[10], x[15], x[6], x[7], x[8], x[9])
+
+
+def _xsalsa20_xor(key32: bytes, nonce24: bytes, data: bytes) -> bytes:
+    subkey = _hsalsa20(key32, nonce24[:16])
+    nonce8 = nonce24[16:24]
+    out = bytearray()
+    for block_idx, offset in enumerate(range(0, len(data), 64)):
+        state = _salsa_state(subkey, nonce8 + struct.pack("<Q", block_idx))
+        core = _salsa20_core(state)
+        ks = struct.pack("<16I", *((core[i] + state[i]) & 0xFFFFFFFF for i in range(16)))
+        out.extend(b ^ k for b, k in zip(data[offset : offset + 64], ks))
+    return bytes(out)
+
+
+def _poly1305_mac(msg: bytes, key32: bytes) -> bytes:
+    r_bytes = bytearray(key32[:16])
+    r_bytes[3] &= 15
+    r_bytes[7] &= 15
+    r_bytes[11] &= 15
+    r_bytes[15] &= 15
+    r_bytes[4] &= 252
+    r_bytes[8] &= 252
+    r_bytes[12] &= 252
+    r = int.from_bytes(r_bytes, "little")
+    s = int.from_bytes(key32[16:32], "little")
+    p = (1 << 130) - 5
+    acc = 0
+    for i in range(0, len(msg), 16):
+        n = int.from_bytes(msg[i : i + 16] + b"\x01", "little")
+        acc = ((acc + n) * r) % p
+    return ((acc + s) % (1 << 128)).to_bytes(16, "little")
+
+
+def crypto_box_seal(plaintext: bytes, recipient_pk: bytes) -> bytes:
+    """Encrypt plaintext for recipient's Curve25519 public key (LibSodium sealed box)."""
+    if len(recipient_pk) != 32:
+        raise ValueError("Expected a 32-byte X25519 recipient public key")
+    eph_sk = os.urandom(32)
+    eph_pk = _x25519(eph_sk, _CURVE25519_BASE_U)
+    nonce = hashlib.blake2b(eph_pk + recipient_pk, digest_size=24).digest()
+    shared = _hsalsa20(_x25519(eph_sk, recipient_pk), b"\x00" * 16)
+    streamed = _xsalsa20_xor(shared, nonce, (b"\x00" * 32) + plaintext)
+    mac = _poly1305_mac(streamed[32:], streamed[:32])
+    return eph_pk + mac + streamed[32:]
+
+
+def encrypt_github_secret(plaintext: str, public_key_b64: str) -> str:
+    """Encrypt a GitHub Actions secret value using the repo's base64 public key."""
+    recipient_pk = base64.b64decode(public_key_b64.strip())
+    sealed = crypto_box_seal(plaintext.encode("utf-8"), recipient_pk)
+    return base64.b64encode(sealed).decode("ascii")
+
+
+# --- Ncell OTP login ---
 
 
 def request_header(msisdn: str, action: str) -> dict:
@@ -235,125 +401,260 @@ def load_local_session(path: Path) -> tuple[dict, str] | None:
     return parsed, acc["msisdn"]
 
 
-def ensure_gh_auth() -> str:
-    if shutil.which("gh") is None:
-        raise RuntimeError(
-            "GitHub CLI (`gh`) is not installed. Install it from https://cli.github.com/ and re-run."
+# --- GitHub REST API client (no `gh` CLI needed) ---
+
+
+def parse_github_repo(value: str) -> str | None:
+    raw = value.strip().rstrip("/")
+    if not raw:
+        return None
+    if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", raw):
+        return raw[:-4] if raw.endswith(".git") else raw
+    match = re.search(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?$", raw)
+    return match.group(1) if match else None
+
+
+def detect_local_origin_repo(start_dir: Path | None = None) -> str | None:
+    base = (start_dir or Path.cwd()).resolve()
+    for folder in (base, *base.parents):
+        cfg = folder / ".git/config"
+        if cfg.is_file():
+            try:
+                text = cfg.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                text = ""
+            origin_section = False
+            for line in text.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("["):
+                    origin_section = stripped.lower() == '[remote "origin"]'
+                elif origin_section and stripped.lower().startswith("url ="):
+                    return parse_github_repo(stripped.split("=", 1)[1])
+            break
+    try:
+        proc = subprocess.run(
+            ["git", "config", "--get", "remote.origin.url"],
+            capture_output=True,
+            text=True,
+            check=False,
         )
-    if run_text(["gh", "auth", "status"], check=False).returncode != 0:
-        print("→ Not logged in to GitHub CLI. Starting `gh auth login`...")
-        if not sys.stdin.isatty() and os.name == "posix":
-            with open("/dev/tty", "rb") as tty_in:
-                rc = subprocess.run(["gh", "auth", "login"], stdin=tty_in).returncode
-        else:
-            rc = subprocess.run(["gh", "auth", "login"]).returncode
-        if rc != 0:
-            raise RuntimeError("GitHub login failed.")
-    return run_text(["gh", "api", "user", "--jq", ".login"]).stdout.strip()
+        if proc.returncode == 0:
+            return parse_github_repo(proc.stdout)
+    except OSError:
+        pass
+    return None
 
 
-def resolve_target_repo(explicit: str | None, gh_user: str) -> str:
+class GitHubClient:
+    """Minimal GitHub REST API client using Python stdlib HTTPSConnection."""
+
+    def __init__(self, token: str):
+        self.token = token.strip()
+
+    def _headers(self, has_body: bool = False) -> dict[str, str]:
+        hdrs = {
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {self.token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "ncell-midnight-setup",
+        }
+        if has_body:
+            hdrs["Content-Type"] = "application/json"
+        return hdrs
+
+    def request_json(
+        self, method: str, path: str, payload: dict | None = None
+    ) -> tuple[int, dict | list | None, str]:
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8") if payload is not None else None
+        conn = http.client.HTTPSConnection(GITHUB_API_HOST, 443, timeout=20)
+        try:
+            conn.request(method, path, body=body, headers=self._headers(has_body=body is not None))
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            if not raw.strip():
+                return resp.status, None, raw
+            try:
+                return resp.status, json.loads(raw), raw
+            except json.JSONDecodeError:
+                return resp.status, None, raw
+        finally:
+            conn.close()
+
+    def download_text(self, path: str) -> str:
+        conn = http.client.HTTPSConnection(GITHUB_API_HOST, 443, timeout=20)
+        try:
+            conn.request("GET", path, headers=self._headers())
+            resp = conn.getresponse()
+            location = resp.getheader("Location")
+            raw = resp.read()
+        finally:
+            conn.close()
+
+        if resp.status in (301, 302, 303, 307, 308) and location:
+            req = urllib.request.Request(location, headers={"User-Agent": "ncell-midnight-setup"})
+            with urllib.request.urlopen(req, timeout=20) as redirected:
+                return redirected.read().decode("utf-8", errors="replace")
+        if 200 <= resp.status < 300:
+            return raw.decode("utf-8", errors="replace")
+        return ""
+
+
+def _error_detail(parsed: dict | list | None, raw: str, status: int) -> str:
+    if isinstance(parsed, dict) and parsed.get("message"):
+        return f"HTTP {status}: {parsed['message']}"
+    return f"HTTP {status}: {raw.strip() or 'request failed'}"
+
+
+def prompt_github_pat(suggested_repo: str | None, explicit_pat: str | None) -> str:
+    if explicit_pat and explicit_pat.strip():
+        return explicit_pat.strip()
+
+    target_hint = suggested_repo or "<YOUR_USERNAME>/ncell-cli"
+    print("  1. Create one Fine-Grained PAT scoped ONLY to your fork:")
+    print("     https://github.com/settings/personal-access-tokens/new")
+    print(f"     • Repository access -> Only select repositories -> {target_hint}")
+    print("     • Repository permissions -> Actions: Read and write")
+    print("     • Repository permissions -> Secrets: Read and write")
+    print("     • Click Generate token and copy it.\n")
+    while True:
+        pat = _read_tty_line("Paste your GitHub PAT (input hidden): ", secret=True).strip()
+        if pat:
+            return pat
+        print("  Token cannot be empty.")
+
+
+def fetch_secrets_public_key(client: GitHubClient, repo: str) -> tuple[str, str]:
+    status, data, raw = client.request_json("GET", f"/repos/{repo}/actions/secrets/public-key")
+    if status == 200 and isinstance(data, dict) and data.get("key_id") and data.get("key"):
+        return str(data["key_id"]), str(data["key"])
+    detail = _error_detail(data, raw, status)
+    if status == 401:
+        raise RuntimeError(f"GitHub rejected the PAT ({detail}).")
+    if status in (403, 404):
+        raise RuntimeError(
+            f"Cannot access Secrets on {repo} ({detail}). "
+            "Check that the fork exists and the PAT has 'Secrets: Read and write' on that repository."
+        )
+    raise RuntimeError(f"Failed fetching repository public key on {repo} ({detail}).")
+
+
+def resolve_target_repo(client: GitHubClient, explicit: str | None, local_repo: str | None) -> str:
     if explicit:
-        return explicit
+        parsed = parse_github_repo(explicit)
+        if not parsed:
+            raise RuntimeError(f"Invalid --repo value: {explicit} (expected owner/name)")
+        return parsed
 
-    local_repo = run_text(
-        ["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
-        check=False,
+    gh_user = ""
+    status, user_data, _ = client.request_json("GET", "/user")
+    if status == 200 and isinstance(user_data, dict):
+        gh_user = str(user_data.get("login") or "").strip()
+
+    if local_repo and (local_repo != UPSTREAM_REPO or gh_user == "rohityadav-sas"):
+        return local_repo
+
+    if gh_user:
+        fork_name = f"{gh_user}/ncell-cli"
+        r_status, _, _ = client.request_json("GET", f"/repos/{fork_name}")
+        if r_status == 200:
+            return fork_name
+
+    while True:
+        entered = prompt("Your forked GitHub repository (owner/name)")
+        parsed = parse_github_repo(entered)
+        if parsed:
+            return parsed
+        print("  Enter repository as owner/name (e.g. alice/ncell-cli).")
+
+
+def enable_workflow(client: GitHubClient, repo: str) -> None:
+    client.request_json("PUT", f"/repos/{repo}/actions/workflows/{WORKFLOW_FILE}/enable")
+
+
+def _list_dispatch_run_ids(client: GitHubClient, repo: str) -> list[dict]:
+    status, data, _ = client.request_json(
+        "GET", f"/repos/{repo}/actions/workflows/{WORKFLOW_FILE}/runs?event=workflow_dispatch&per_page=5"
     )
-    if local_repo.returncode == 0:
-        repo_name = local_repo.stdout.strip()
-        if repo_name and (repo_name != UPSTREAM_REPO or gh_user == "rohityadav-sas"):
-            return repo_name
-
-    fork_name = f"{gh_user}/ncell-cli"
-    fork_check = run_text(["gh", "api", f"repos/{fork_name}"], check=False)
-    if fork_check.returncode == 0:
-        return fork_name
-
-    raise RuntimeError(
-        f"Fork not found at https://github.com/{fork_name}. "
-        f"Fork https://github.com/{UPSTREAM_REPO} first, enable Workflows on your fork's Actions tab, "
-        "then re-run `python automation/setup.py` (or pass `--repo owner/name`)."
-    )
+    if status == 200 and isinstance(data, dict):
+        return list(data.get("workflow_runs") or [])
+    return []
 
 
-def enable_actions(repo: str) -> None:
-    run_text(
-        ["gh", "api", "-X", "PUT", f"repos/{repo}/actions/permissions", "-F", "enabled=true"],
-        check=False,
-    )
-    run_text(
-        ["gh", "api", "-X", "PUT", f"repos/{repo}/actions/workflows/{WORKFLOW_FILE}/enable"],
-        check=False,
-    )
-
-
-def dispatch_and_watch_dry_run(repo: str) -> None:
+def dispatch_and_watch_dry_run(client: GitHubClient, repo: str) -> None:
     print("→ Running immediate dry-run verification on GitHub Actions...")
-    cmd = [
-        "gh",
-        "workflow",
-        "run",
-        WORKFLOW_FILE,
-        "--repo",
-        repo,
-        "-f",
-        "immediate=true",
-        "-f",
-        "dry_run=true",
-    ]
-    res = run_text(cmd, check=False)
-    if res.returncode != 0:
-        enable_actions(repo)
-        res = run_text(cmd, check=False)
-    if res.returncode != 0:
-        detail = (res.stderr or res.stdout).strip()
-        if "disabled" not in detail.lower() and "403" not in detail:
-            raise RuntimeError(f"{' '.join(cmd)} failed: {detail}")
+    known_ids = {int(r["id"]) for r in _list_dispatch_run_ids(client, repo) if r.get("id")}
+    payload = {"ref": "main", "inputs": {"immediate": "true", "dry_run": "true"}}
+    dispatch_path = f"/repos/{repo}/actions/workflows/{WORKFLOW_FILE}/dispatches"
+
+    status, data, raw = client.request_json("POST", dispatch_path, payload)
+    if status != 204:
+        enable_workflow(client, repo)
+        status, data, raw = client.request_json("POST", dispatch_path, payload)
+
+    if status != 204:
+        detail = _error_detail(data, raw, status)
+        if "disabled" not in detail.lower() and status != 403:
+            raise RuntimeError(f"Workflow dispatch failed ({detail})")
         print("\nAction required once on a brand-new fork:")
         print(f"  Open https://github.com/{repo}/actions and click 'I understand my workflows, go ahead and enable them'.")
         _read_tty_line("Press Enter once enabled (or Ctrl+C to skip test): ")
-        enable_actions(repo)
-        run_text(cmd)
+        enable_workflow(client, repo)
+        status, data, raw = client.request_json("POST", dispatch_path, payload)
+        if status != 204:
+            raise RuntimeError(f"Workflow dispatch failed ({_error_detail(data, raw, status)})")
 
-    # Wait briefly for the newly created run to appear, then stream until completion.
-    run_id = ""
-    for _ in range(15):
-        out = run_text(
-            [
-                "gh",
-                "run",
-                "list",
-                "--repo",
-                repo,
-                "--workflow",
-                WORKFLOW_FILE,
-                "--event",
-                "workflow_dispatch",
-                "--limit",
-                "1",
-                "--json",
-                "databaseId,status",
-            ],
-            check=False,
-        )
-        if out.returncode == 0 and out.stdout.strip():
-            rows = json.loads(out.stdout)
-            if rows:
-                run_id = str(rows[0]["databaseId"])
+    run_obj: dict | None = None
+    for _ in range(20):
+        for r in _list_dispatch_run_ids(client, repo):
+            rid = int(r.get("id") or 0)
+            if rid and rid not in known_ids:
+                run_obj = r
                 break
+        if run_obj:
+            break
         time.sleep(1.5)
 
-    if not run_id:
-        print(f"✓ Dispatched dry-run test. Check status: gh run list --repo {repo} --workflow {WORKFLOW_FILE}")
+    if not run_obj:
+        print(f"✓ Dispatched dry-run test. Check status at https://github.com/{repo}/actions")
         return
 
-    print(f"  Watching run {run_id} (takes ~15-30s)...")
-    subprocess.run(["gh", "run", "watch", run_id, "--repo", repo, "--exit-status"], check=False)
-    log_proc = run_text(["gh", "run", "view", run_id, "--repo", repo, "--log"], check=False)
-    for line in log_proc.stdout.splitlines():
-        if "+05:45]" in line:
-            print("  " + line[line.find("[") :])
+    run_id = int(run_obj["id"])
+    run_url = str(run_obj.get("html_url") or f"https://github.com/{repo}/actions/runs/{run_id}")
+    print(f"  Watching run #{run_id} (usually ~15-30s)...")
+
+    last_status = ""
+    deadline = time.monotonic() + 240.0
+    conclusion = ""
+    while time.monotonic() < deadline:
+        r_status, r_data, _ = client.request_json("GET", f"/repos/{repo}/actions/runs/{run_id}")
+        if r_status == 200 and isinstance(r_data, dict):
+            cur_status = str(r_data.get("status") or "")
+            if cur_status and cur_status != last_status:
+                print(f"  • Status: {cur_status}")
+                last_status = cur_status
+            if cur_status == "completed":
+                conclusion = str(r_data.get("conclusion") or "unknown")
+                break
+        time.sleep(2.5)
+
+    if not conclusion:
+        print(f"  Still running; monitor at {run_url}")
+        return
+
+    j_status, j_data, _ = client.request_json("GET", f"/repos/{repo}/actions/runs/{run_id}/jobs")
+    if j_status == 200 and isinstance(j_data, dict):
+        for job in j_data.get("jobs") or []:
+            jid = job.get("id")
+            if not jid:
+                continue
+            logs_text = client.download_text(f"/repos/{repo}/actions/jobs/{jid}/logs")
+            for line in logs_text.splitlines():
+                if "+05:45]" in line:
+                    print("  " + line[line.find("[") :])
+
+    if conclusion != "success":
+        raise RuntimeError(f"Dry-run workflow finished with conclusion={conclusion}. Inspect: {run_url}")
+    print(f"✓ Dry-run succeeded! ({run_url})")
 
 
 def build_cronjob_curl(repo: str, pat: str) -> str:
@@ -369,47 +670,42 @@ def build_cronjob_curl(repo: str, pat: str) -> str:
     )
 
 
-def guide_cronjob_setup(repo: str, explicit_pat: str | None) -> None:
+def guide_cronjob_setup(repo: str, pat: str) -> None:
     print("\n=== Step 4/4: Schedule Daily Trigger on cron-job.org ===")
-    print("  1. Create a Fine-Grained PAT scoped ONLY to your fork:")
-    print("     https://github.com/settings/personal-access-tokens/new")
-    print(f"     • Repository access -> Only select repositories -> {repo}")
-    print("     • Repository permissions -> Actions -> Read and write")
-    print("     • Click Generate token and copy it.")
-    pat = (
-        explicit_pat.strip()
-        if explicit_pat is not None
-        else _read_tty_line(
-            "\nPaste that token here to craft your cURL command (or press Enter to use placeholder): "
-        ).strip()
-    )
     curl_cmd = build_cronjob_curl(repo, pat)
-    print("\n  2. Open https://cron-job.org -> Create cronjob -> Import from cURL:")
-    print("     Copy & paste this exact command:\n")
+    print("  1. Open https://cron-job.org -> Create cronjob -> Import from cURL")
+    print("  2. Paste this exact crafted command:\n")
     print(curl_cmd)
     print("\n  3. Set the schedule:")
     print("     • Easy:   Every day at 23:55 (Timezone: Asia/Kathmandu)")
     print("     • Custom: 10 18 * * *        (Timezone: UTC)")
     print("  4. Click CREATE. Done — Ncell will auto-subscribe every midnight at 00:00:01 NPT!")
+    print("\n  Optional: you can uncheck 'Secrets' on that PAT in GitHub Settings now that setup is done.")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Near-zero-config setup for GitHub Actions midnight Ncell subscribe."
+        description="Zero-dependency setup for GitHub Actions midnight Ncell subscribe (no `gh` CLI required)."
     )
     parser.add_argument("--repo", help="GitHub repo (owner/name); defaults to cloned fork or <user>/ncell-cli")
     parser.add_argument("--number", help="Ncell number for fresh cloud OTP login")
-    parser.add_argument("--pat", help="Fine-grained GitHub PAT for crafting the cron-job.org cURL command")
+    parser.add_argument("--pat", help="Fine-grained GitHub PAT (Actions + Secrets Read and write)")
     parser.add_argument("--session", type=Path, help="Explicit local session.json path to upload")
     parser.add_argument("--use-local-session", action="store_true", help="Reuse default local session.json without OTP login")
     parser.add_argument("--skip-test", action="store_true", help="Skip immediate dry-run verification")
     args = parser.parse_args()
 
     try:
-        print("=== Step 1/4: GitHub Fork & Actions ===")
-        gh_user = ensure_gh_auth()
-        repo = resolve_target_repo(args.repo, gh_user)
-        print(f"✓ Using GitHub repository: {repo}")
+        print("=== Step 1/4: GitHub PAT & Fork ===")
+        local_repo = detect_local_origin_repo()
+        suggested = parse_github_repo(args.repo) if args.repo else (
+            local_repo if local_repo and local_repo != UPSTREAM_REPO else None
+        )
+        pat = prompt_github_pat(suggested, args.pat)
+        client = GitHubClient(pat)
+        repo = resolve_target_repo(client, args.repo, local_repo)
+        key_id, public_key_b64 = fetch_secrets_public_key(client, repo)
+        print(f"✓ Verified GitHub access on {repo}")
 
         print("\n=== Step 2/4: Dedicated Ncell Session ===")
         if args.session:
@@ -437,17 +733,24 @@ def main() -> int:
                 session_data, msisdn = otp_login_session(args.number)
 
         compact_session = json.dumps(session_data, separators=(",", ":"))
-        run_text(["gh", "secret", "set", "NCELL_SESSION", "--repo", repo], stdin_data=compact_session)
-        print(f"✓ Saved encrypted-ready secret NCELL_SESSION on {repo} (account {msisdn})")
+        encrypted_value = encrypt_github_secret(compact_session, public_key_b64)
+        s_status, s_data, s_raw = client.request_json(
+            "PUT",
+            f"/repos/{repo}/actions/secrets/NCELL_SESSION",
+            {"encrypted_value": encrypted_value, "key_id": key_id},
+        )
+        if s_status not in (201, 204):
+            raise RuntimeError(f"Failed saving secret NCELL_SESSION ({_error_detail(s_data, s_raw, s_status)})")
+        print(f"✓ Saved encrypted secret NCELL_SESSION on {repo} (account {msisdn})")
 
         print("\n=== Step 3/4: Verify Workflow ===")
-        enable_actions(repo)
+        enable_workflow(client, repo)
         if not args.skip_test:
-            dispatch_and_watch_dry_run(repo)
+            dispatch_and_watch_dry_run(client, repo)
         else:
             print("  Skipped live dry-run test (--skip-test).")
 
-        guide_cronjob_setup(repo, args.pat)
+        guide_cronjob_setup(repo, pat)
         return 0
     except Exception as err:
         print(f"Error: {err}", file=sys.stderr)

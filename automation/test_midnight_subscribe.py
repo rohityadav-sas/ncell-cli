@@ -2,7 +2,9 @@
 """Unit tests for automation/midnight_subscribe.py and automation/setup.py."""
 
 from datetime import datetime, timezone
+import base64
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -130,6 +132,34 @@ class MidnightSubscribeTests(unittest.TestCase):
         )
         self.assertIn("Authorization: Bearer github_pat_test123", curl_cmd)
         self.assertIn('{"ref":"main"}', curl_cmd)
+
+    def test_pure_python_github_secret_sealed_box_and_repo_parsing(self):
+        self.assertEqual(
+            setup_mod.parse_github_repo("https://github.com/alice/ncell-cli.git"),
+            "alice/ncell-cli",
+        )
+        self.assertEqual(
+            setup_mod.parse_github_repo("git@github.com:alice/ncell-cli.git"),
+            "alice/ncell-cli",
+        )
+        self.assertEqual(setup_mod.parse_github_repo("alice/ncell-cli"), "alice/ncell-cli")
+
+        # Verify pure-Python X25519 + XSalsa20-Poly1305 sealed box structure (and PyNaCl round-trip if available)
+        secret_text = '{"active":"9800000001","accounts":[{"msisdn":"9800000001","refresh_token":"rt"}]}'
+        try:
+            from nacl.public import PrivateKey, SealedBox
+
+            sk = PrivateKey.generate()
+            pk_b64 = base64.b64encode(bytes(sk.public_key)).decode("ascii")
+            enc_b64 = setup_mod.encrypt_github_secret(secret_text, pk_b64)
+            decrypted = SealedBox(sk).decrypt(base64.b64decode(enc_b64))
+            self.assertEqual(decrypted.decode("utf-8"), secret_text)
+        except ImportError:
+            pk_b64 = base64.b64encode(setup_mod._x25519(os.urandom(32), setup_mod._CURVE25519_BASE_U)).decode("ascii")
+            enc_1 = base64.b64decode(setup_mod.encrypt_github_secret(secret_text, pk_b64))
+            enc_2 = base64.b64decode(setup_mod.encrypt_github_secret(secret_text, pk_b64))
+            self.assertEqual(len(enc_1), 32 + 16 + len(secret_text.encode("utf-8")))
+            self.assertNotEqual(enc_1[:32], enc_2[:32])
 
 
 if __name__ == "__main__":
