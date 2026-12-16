@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Unit tests for automation/midnight_subscribe.py."""
+"""Unit tests for automation/midnight_subscribe.py and automation/setup.py."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import tempfile
 import unittest
 
 import midnight_subscribe as ms
+import setup as setup_mod
 
 
 class MidnightSubscribeTests(unittest.TestCase):
@@ -50,7 +51,6 @@ class MidnightSubscribeTests(unittest.TestCase):
             reloaded, _ = ms.load_session_with_cache(seed_1, state)
             self.assertEqual(reloaded["accounts"][0]["refresh_token"], "r2_rotated")
 
-            # Re-uploading a new NCELL_SESSION automatically rotates key and discards stale cache.
             seed_2 = '{"active":"9800000001","accounts":[{"msisdn":"9800000001","device_id":"d2","access_token":"a_new","refresh_token":"r_new"}]}'
             reset, _ = ms.load_session_with_cache(seed_2, state)
             self.assertEqual(reset["accounts"][0]["refresh_token"], "r_new")
@@ -76,6 +76,25 @@ class MidnightSubscribeTests(unittest.TestCase):
         summary = ms.safe_response_summary(raw)
         self.assertIn("BIL1000", summary)
         self.assertIn("2026-12-17T00:00:01.045", summary)
+
+    def test_setup_number_normalization_and_session_builder(self):
+        self.assertEqual(setup_mod.normalize_number("+977 980-000-0001"), "9800000001")
+        self.assertEqual(setup_mod.normalize_number("9812345678"), "9812345678")
+        with self.assertRaises(ValueError):
+            setup_mod.normalize_number("12345")
+
+        now = datetime(2026, 12, 17, 0, 0, 0, tzinfo=timezone.utc)
+        session = setup_mod.build_session_json(
+            "9800000001",
+            "0123456789abcdef",
+            {"accessToken": "tok", "refreshToken": "ref", "expiresIn": 900},
+            now_utc=now,
+        )
+        self.assertEqual(session["active"], "9800000001")
+        acc = session["accounts"][0]
+        self.assertEqual(acc["device_id"], "0123456789abcdef")
+        self.assertEqual(acc["refresh_token"], "ref")
+        self.assertTrue(acc["access_token_expires_at"].startswith("2026-12-17T00:15:00"))
 
 
 if __name__ == "__main__":
