@@ -24,24 +24,6 @@ curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/ncell-cli/main/insta
 irm https://raw.githubusercontent.com/rohityadav-sas/ncell-cli/main/install.ps1 | iex
 ```
 
-| OS  | Installs to |
-| --- | --- |
-| Linux / macOS | `~/.local/bin/ncell` | 
-| Windows | `%LOCALAPPDATA%\Programs\ncell-cli\ncell.exe` |
-
-Install a specific version or in a specific folder:
-
-**Linux / macOS**
-```sh
-curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/ncell-cli/main/install.sh | NCELL_VERSION=v0.6.4 sh
-```
-**Windows**
-```powershell
-$env:NCELL_VERSION = 'v0.6.4'; irm https://raw.githubusercontent.com/rohityadav-sas/ncell-cli/main/install.ps1 | iex
-```
-
-`NCELL_INSTALL_DIR` changes the install folder in both scripts. On Linux and macOS it must be an absolute path; on Windows, relative paths are converted to full paths before installation.
-
 ### Updating
 
 Run `ncell -U` (or `ncell update`) at any time to check for and install the latest release:
@@ -49,10 +31,6 @@ Run `ncell -U` (or `ncell update`) at any time to check for and install the late
 ```sh
 ncell -U
 ```
-
-You can also re-run the quick install command above to update.
-
-To uninstall, simply delete the `ncell` binary from the install folder.
 
 ## Example
 
