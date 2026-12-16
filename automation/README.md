@@ -14,8 +14,6 @@ git clone https://github.com/<YOUR_USERNAME>/ncell-cli
 cd ncell-cli
 python automation/setup.py
 ```
-*(On macOS/Linux, use `python3 automation/setup.py` if `python` is not available.)*
-
 ### 3. Follow the guided prompts to finish
 `setup.py` handles everything interactively and tells you each next click:
 1. Guides you to create one Fine-Grained GitHub PAT (`Actions: Read and write` + `Secrets: Read and write` scoped only to your fork) and asks you to paste it once.
