@@ -1,0 +1,39 @@
+name: Midnight subscribe (manual / webhook dispatch)
+
+on:
+  workflow_dispatch:
+    inputs:
+      immediate:
+        description: Run calibration/subscribe 5s from now instead of waiting for 00:00:01 NPT
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: Refresh & sync private Gist + calibrate RTT without subscribing
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ncell-midnight-subscribe
+  cancel-in-progress: false
+
+jobs:
+  subscribe-1225:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NCELL_GIST_ID: ${{ secrets.NCELL_GIST_ID }}
+      NCELL_GIST_TOKEN: ${{ secrets.NCELL_GIST_TOKEN }}
+      NCELL_SESSION_KEY: ${{ secrets.NCELL_SESSION_KEY }}
+      IMMEDIATE: ${{ inputs.immediate }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: automation
+      - name: Run RTT-compensated subscriber
+        run: python3 automation/midnight_subscribe.py
