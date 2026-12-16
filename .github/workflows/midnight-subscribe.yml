@@ -3,13 +3,18 @@ name: Midnight subscribe (manual / webhook dispatch)
 on:
   workflow_dispatch:
     inputs:
+      plan_id:
+        description: Plan ID to subscribe (default 1225 = FREE 100MB Data)
+        required: false
+        type: string
+        default: ''
       immediate:
         description: Run calibration/subscribe 5s from now instead of waiting for 00:00:01 NPT
         required: false
         type: boolean
         default: false
       dry_run:
-        description: Refresh & sync private Gist + calibrate RTT without subscribing
+        description: Refresh token, save encrypted state, and calibrate RTT without subscribing
         required: false
         type: boolean
         default: false
@@ -22,18 +27,34 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  subscribe-1225:
+  subscribe:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
+      NCELL_SESSION: ${{ secrets.NCELL_SESSION }}
       NCELL_GIST_ID: ${{ secrets.NCELL_GIST_ID }}
       NCELL_GIST_TOKEN: ${{ secrets.NCELL_GIST_TOKEN }}
       NCELL_SESSION_KEY: ${{ secrets.NCELL_SESSION_KEY }}
+      NCELL_PLAN_ID: ${{ inputs.plan_id || vars.NCELL_PLAN_ID || '1225' }}
       IMMEDIATE: ${{ inputs.immediate }}
       DRY_RUN: ${{ inputs.dry_run }}
     steps:
       - uses: actions/checkout@v6
         with:
           sparse-checkout: automation
+      - name: Restore encrypted session state
+        if: secrets.NCELL_GIST_ID == ''
+        uses: actions/cache/restore@v4
+        with:
+          path: .ncell-state/session.enc
+          key: ncell-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ncell-state-
       - name: Run RTT-compensated subscriber
         run: python3 automation/midnight_subscribe.py
+      - name: Save updated encrypted session state
+        if: always() && secrets.NCELL_GIST_ID == ''
+        uses: actions/cache/save@v4
+        with:
+          path: .ncell-state/session.enc
+          key: ncell-state-${{ github.run_id }}-${{ github.run_attempt }}

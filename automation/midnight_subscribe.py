@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """RTT-compensated midnight subscriber for GitHub Actions (isolated from main CLI).
 
-Reads an OpenSSL-encrypted Ncell session from a private GitHub Gist, refreshes
-the rotating access/refresh token ahead of midnight, measures live TLS round-trip
-latency to sca.ncell.com.np, and dispatches POST /v1.0/billingmgt/product/subscribe
-on a pre-warmed socket compensated by half-RTT so arrival lands right after
-00:00:01 Asia/Kathmandu.
+Near zero-config storage:
+- Default (plug-and-play): Needs only ONE GitHub Actions secret (`NCELL_SESSION`,
+  the JSON from `session.json`). Rotated tokens are persisted in GitHub Actions
+  Cache at `.ncell-state/session.enc`, AES-256-CBC encrypted using a key derived
+  from `sha256(NCELL_SESSION)`. Re-uploading `NCELL_SESSION` automatically
+  rotates the key and invalidates stale cached state.
+- Optional Gist backend: If `NCELL_GIST_ID`, `NCELL_GIST_TOKEN`, and
+  `NCELL_SESSION_KEY` are set, loads/saves `ncell-session.enc` in a private Gist.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import hashlib
 import http.client
 import json
 import os
+from pathlib import Path
 import socket
 import statistics
 import subprocess
@@ -27,7 +32,21 @@ HOST = "sca.ncell.com.np"
 BASE_PATH = "/adl/et/telco/selfcare/ncell/api"
 REFRESH_PATH = f"{BASE_PATH}/v1.0/user/refresh/token"
 SUBSCRIBE_PATH = f"{BASE_PATH}/v1.0/billingmgt/product/subscribe"
+CATEGORY_PATH = f"{BASE_PATH}/v1.0/query/category"
+CATEGORY_PLANS_PATH = f"{BASE_PATH}/v1.0/product/category-plans"
+BEST_OFFERS_PATH = f"{BASE_PATH}/v1.0/campaignmgt/campaigns/query/v2"
+
 GIST_FILENAME = "ncell-session.enc"
+STATE_FILE = Path(".ncell-state/session.enc")
+
+DEFAULT_PLAN_ID = "1225"
+BUILTIN_PLANS = {
+    "1225": {
+        "subscriptionCode": "5021027",
+        "productName": "FREE 100MB_NcellApp",
+        "productPrice": "0.00",
+    }
+}
 
 TARGET_SECOND_OFFSET = 1.025  # Target server-side arrival: 00:00:01.025 +05:45
 MAX_HALF_RTT_SECS = 0.220
@@ -50,6 +69,19 @@ def mask_github_secret(value: str | None) -> None:
         for line in value.splitlines():
             if line:
                 print(f"::add-mask::{line}", flush=True)
+
+
+def mask_account_secrets(session: dict) -> None:
+    mask_github_secret(session.get("active"))
+    for acc in session.get("accounts") or []:
+        mask_github_secret(acc.get("msisdn"))
+        mask_github_secret(acc.get("device_id"))
+        mask_github_secret(acc.get("access_token"))
+        mask_github_secret(acc.get("refresh_token"))
+
+
+def derive_cache_key(seed_secret: str) -> str:
+    return hashlib.sha256(seed_secret.strip().encode("utf-8")).hexdigest()
 
 
 def resolve_target_npt(now_ts: float, immediate: bool) -> datetime:
@@ -111,7 +143,8 @@ def openssl_decrypt(ciphertext: str, key: str) -> str:
     )
     if proc.returncode != 0:
         raise RuntimeError(
-            f"OpenSSL decryption failed (code {proc.returncode}): {proc.stderr.decode('utf-8', errors='replace').strip()}"
+            f"OpenSSL decryption failed (code {proc.returncode}): "
+            f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
         )
     return proc.stdout.decode("utf-8")
 
@@ -164,6 +197,34 @@ def save_session_to_gist(gist_id: str, token: str, enc_key: str, session: dict) 
     )
 
 
+def load_session_with_cache(
+    seed_json: str, state_path: Path = STATE_FILE
+) -> tuple[dict, str]:
+    """Load latest encrypted session from Actions cache, falling back to `seed_json`."""
+    seed_session = json.loads(seed_json)
+    mask_account_secrets(seed_session)
+    cache_key = derive_cache_key(seed_json)
+    if state_path.is_file():
+        ciphertext = state_path.read_text(encoding="utf-8").strip()
+        if ciphertext:
+            try:
+                cached = json.loads(openssl_decrypt(ciphertext, cache_key))
+                mask_account_secrets(cached)
+                return cached, cache_key
+            except (RuntimeError, json.JSONDecodeError):
+                # Re-seeded NCELL_SESSION changes the derived key cleanly.
+                log("Cached encrypted state did not match current NCELL_SESSION; using fresh secret.")
+    return seed_session, cache_key
+
+
+def save_session_to_cache(
+    session: dict, cache_key: str, state_path: Path = STATE_FILE
+) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    plaintext = json.dumps(session, separators=(",", ":"))
+    state_path.write_text(openssl_encrypt(plaintext, cache_key) + "\n", encoding="utf-8")
+
+
 def active_account(session: dict) -> dict:
     active = session.get("active")
     accounts = session.get("accounts") or []
@@ -172,16 +233,7 @@ def active_account(session: dict) -> dict:
             return acc
     if accounts:
         return accounts[0]
-    raise RuntimeError("No active account in decrypted session")
-
-
-def mask_account_secrets(session: dict) -> None:
-    mask_github_secret(session.get("active"))
-    for acc in session.get("accounts") or []:
-        mask_github_secret(acc.get("msisdn"))
-        mask_github_secret(acc.get("device_id"))
-        mask_github_secret(acc.get("access_token"))
-        mask_github_secret(acc.get("refresh_token"))
+    raise RuntimeError("No active account in session")
 
 
 def parse_expiry_epoch(raw: str | None) -> float | None:
@@ -208,7 +260,9 @@ def compute_expiry_iso(expires_in: object, now_utc: datetime) -> str | None:
     return None
 
 
-def request_header(msisdn: str, action: str, now_utc: datetime, device_id: str | None = None) -> dict:
+def request_header(
+    msisdn: str, action: str, now_utc: datetime, device_id: str | None = None
+) -> dict:
     hdr = {
         "requestId": str(uuid.uuid4()),
         "timestamp": now_utc.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
@@ -226,6 +280,21 @@ def request_header(msisdn: str, action: str, now_utc: datetime, device_id: str |
     return hdr
 
 
+def ncell_post(path: str, payload: dict, token: str | None = None) -> tuple[int, dict]:
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    conn = http.client.HTTPSConnection(HOST, 443, timeout=20)
+    try:
+        conn.request("POST", path, body=body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        return resp.status, json.loads(raw)
+    finally:
+        conn.close()
+
+
 def refresh_ncell_session(session: dict) -> dict:
     acc = active_account(session)
     msisdn = acc["msisdn"]
@@ -239,22 +308,14 @@ def refresh_ncell_session(session: dict) -> dict:
         "refreshTokenRequest": {"refreshToken": old_refresh},
         "requestHeader": request_header(msisdn, "LOGOUT_ACTION", now_utc, device_id=device_id),
     }
-    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-
-    conn = http.client.HTTPSConnection(HOST, 443, timeout=20)
-    try:
-        conn.request("POST", REFRESH_PATH, body=body, headers={"Content-Type": "application/json"})
-        resp = conn.getresponse()
-        raw = resp.read().decode("utf-8", errors="replace")
-    finally:
-        conn.close()
-
-    parsed = json.loads(raw)
+    status, parsed = ncell_post(REFRESH_PATH, payload)
     hdr = parsed.get("responseHeader", {})
     code = str(hdr.get("responseCode", ""))
     desc_disp = str(hdr.get("responseDescDisplay", ""))
-    if not (200 <= resp.status < 300) or code != "200":
-        raise RuntimeError(f"Token refresh rejected: HTTP {resp.status} code={code} detail={desc_disp}")
+    if not (200 <= status < 300) or code != "200":
+        raise RuntimeError(
+            f"Token refresh rejected: HTTP {status} code={code} detail={desc_disp}"
+        )
 
     auth_resp = parsed.get("userAuthResponse") or parsed.get("validateOTPResponse") or {}
     new_access = (auth_resp.get("accessToken") or "").strip()
@@ -275,7 +336,92 @@ def refresh_ncell_session(session: dict) -> dict:
     return session
 
 
-def build_subscribe_payload(account: dict, target_npt: datetime) -> tuple[bytes, dict[str, str]]:
+def resolve_plan_spec(account: dict, plan_id: str) -> dict[str, str]:
+    plan_id = plan_id.strip() or DEFAULT_PLAN_ID
+    if plan_id in BUILTIN_PLANS:
+        return BUILTIN_PLANS[plan_id]
+
+    msisdn = account["msisdn"]
+    token = account["access_token"]
+    now_utc = datetime.now(timezone.utc)
+
+    status, cats = ncell_post(
+        CATEGORY_PATH,
+        {"requestHeader": request_header(msisdn, "SHOP", now_utc), "roaming": False},
+        token=token,
+    )
+    if not (200 <= status < 300):
+        raise RuntimeError(f"Failed to query plan categories (HTTP {status})")
+
+    for cat in cats.get("categoryList") or []:
+        if cat.get("name") not in {"GSM_DATA", "GSM_VOICE", "GSM_SMS"}:
+            continue
+        cat_id = cat.get("id")
+        if cat_id is None:
+            continue
+        _, res = ncell_post(
+            CATEGORY_PLANS_PATH,
+            {
+                "languageCode": "1",
+                "keyword": "",
+                "pageableDto": {"pageNumber": 0, "pageSize": 100},
+                "sortby": {"name": "price", "isDescending": False},
+                "categoryId": cat_id,
+                "msisdn": msisdn,
+                "requestHeader": request_header(msisdn, "SHOP", datetime.now(timezone.utc)),
+            },
+            token=token,
+        )
+        for pkg in res.get("availablePackages") or []:
+            if str(pkg.get("id", "")).strip() == plan_id:
+                sub_code = ((pkg.get("techInfo") or {}).get("subscriptionCode") or "").strip()
+                name = (pkg.get("ncellName") or "").strip()
+                price = str(((pkg.get("productOfferingPrice") or {}).get("price") or "")).strip()
+                if sub_code and name and price:
+                    return {
+                        "subscriptionCode": sub_code,
+                        "productName": name,
+                        "productPrice": price,
+                    }
+
+    _, best = ncell_post(
+        BEST_OFFERS_PATH,
+        {
+            "queryCampingDto": {
+                "campaignStatus": "",
+                "campaignType": "NA",
+                "channel": "sca",
+                "msisdn": msisdn,
+                "sortCriteria": "price",
+                "isDescending": False,
+            },
+            "requestHeader": request_header(msisdn, "CAMPAIGN", datetime.now(timezone.utc)),
+        },
+        token=token,
+    )
+    for camp in best.get("subscriberEligibleCampaigns") or []:
+        if str(camp.get("offerId", "")).strip() == plan_id:
+            params = (camp.get("actions") or {}).get("params") or []
+            sub_code = next(
+                (p.get("value") for p in params if p.get("name") == "optin_store_r_id"),
+                camp.get("subscriptionCode") or "",
+            )
+            name = (camp.get("offerName") or camp.get("campaignName") or "").strip()
+            price_val = camp.get("price")
+            price = f"{float(price_val):.2f}" if isinstance(price_val, (int, float)) else str(price_val or "")
+            if sub_code and name and price:
+                return {
+                    "subscriptionCode": str(sub_code),
+                    "productName": name,
+                    "productPrice": price,
+                }
+
+    raise RuntimeError(f"Plan ID {plan_id} not found in Ncell catalog")
+
+
+def build_subscribe_payload(
+    account: dict, target_npt: datetime, plan: dict[str, str]
+) -> tuple[bytes, dict[str, str]]:
     msisdn = account["msisdn"]
     device_id = account["device_id"]
     token = account["access_token"]
@@ -292,10 +438,10 @@ def build_subscribe_payload(account: dict, target_npt: datetime) -> tuple[bytes,
             "productSubscriptionSummaryRequest": {
                 "deviceId": device_id,
                 "msisdn": msisdn,
-                "subscriptionCode": "5021027",
-                "productName": "FREE 100MB_NcellApp",
-                "productPrice": "0.00",
-                "ncellProductName": "FREE 100MB_NcellApp",
+                "subscriptionCode": plan["subscriptionCode"],
+                "productName": plan["productName"],
+                "productPrice": plan["productPrice"],
+                "ncellProductName": plan["productName"],
                 "medium": "APP",
                 "linkId": "0000000000000000",
                 "termCode": 0,
@@ -330,9 +476,7 @@ def measure_warm_rtts(conn: http.client.HTTPSConnection, samples: int = 4) -> li
         conn.request("HEAD", "/", headers={"Connection": "keep-alive"})
         resp = conn.getresponse()
         resp.read()
-        elapsed = time.monotonic() - t0
-        # Discard first sample when computing steady-state TCP+TLS reuse if >1 samples exist.
-        rtts.append(elapsed)
+        rtts.append(time.monotonic() - t0)
         if idx + 1 < samples:
             time.sleep(0.15)
     return rtts
@@ -345,7 +489,11 @@ def compute_compensated_send_time(target_npt: datetime, rtts: list[float]) -> tu
     target_ts = target_npt.timestamp()
     midnight_ts = target_npt.replace(second=0, microsecond=0).timestamp()
     floor_ts = midnight_ts + MIN_SAFETY_AFTER_MIDNIGHT
-    send_ts = max(target_ts - half_rtt, floor_ts) if target_ts > midnight_ts + 0.5 else target_ts - half_rtt
+    send_ts = (
+        max(target_ts - half_rtt, floor_ts)
+        if target_ts > midnight_ts + 0.5
+        else target_ts - half_rtt
+    )
     return send_ts, half_rtt
 
 
@@ -376,17 +524,20 @@ def safe_response_summary(raw_body: str) -> str:
         return f"<non-json {len(raw_body)} bytes>"
 
 
-def require_env(name: str) -> str:
-    val = os.environ.get(name, "").strip()
-    if not val:
-        raise RuntimeError(f"Missing required environment variable: {name}")
-    return val
-
-
 def main() -> int:
-    gist_id = require_env("NCELL_GIST_ID")
-    gist_token = require_env("NCELL_GIST_TOKEN")
-    enc_key = require_env("NCELL_SESSION_KEY")
+    gist_id = os.environ.get("NCELL_GIST_ID", "").strip()
+    gist_token = os.environ.get("NCELL_GIST_TOKEN", "").strip()
+    gist_key = os.environ.get("NCELL_SESSION_KEY", "").strip()
+    seed_session_json = os.environ.get("NCELL_SESSION", "").strip()
+
+    use_gist = bool(gist_id and gist_token and gist_key)
+    if not use_gist and not seed_session_json:
+        raise RuntimeError(
+            "Missing session secret: set NCELL_SESSION (recommended, 1 secret) "
+            "or set NCELL_GIST_ID + NCELL_GIST_TOKEN + NCELL_SESSION_KEY."
+        )
+
+    plan_id = os.environ.get("NCELL_PLAN_ID", "").strip() or DEFAULT_PLAN_ID
     immediate = os.environ.get("IMMEDIATE", "false").lower() == "true"
     dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
     max_late_secs = float(os.environ.get("MAX_LATE_SECS", str(DEFAULT_MAX_LATE_SECS)))
@@ -396,34 +547,57 @@ def main() -> int:
     target_ts = target_npt.timestamp()
     remaining = target_ts - now_ts
 
-    log(f"Runner started (immediate={immediate}, dry_run={dry_run}, target={target_npt.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]} +05:45).")
+    mode = "gist" if use_gist else "encrypted-cache"
+    log(
+        f"Runner started (mode={mode}, plan={plan_id}, immediate={immediate}, dry_run={dry_run}, "
+        f"target={target_npt.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]} +05:45)."
+    )
 
     if not immediate and remaining > MAX_WAIT_SECS:
-        log(f"Aborting: target midnight is {remaining:.1f}s away (> {MAX_WAIT_SECS:.0f}s limit). Pass immediate=true for out-of-window runs.")
+        log(
+            f"Aborting: target midnight is {remaining:.1f}s away (> {MAX_WAIT_SECS:.0f}s limit). "
+            "Pass immediate=true for out-of-window runs."
+        )
         return 1
     if not immediate and remaining < -max_late_secs:
-        log(f"Aborting: runner started {-remaining:.1f}s past target (> max_late_secs={max_late_secs:.0f}s).")
+        log(
+            f"Aborting: runner started {-remaining:.1f}s past target "
+            f"(> max_late_secs={max_late_secs:.0f}s)."
+        )
         return 1
 
-    session = load_session_from_gist(gist_id, gist_token, enc_key)
+    cache_key = ""
+    if use_gist:
+        session = load_session_from_gist(gist_id, gist_token, gist_key)
+    else:
+        session, cache_key = load_session_with_cache(seed_session_json)
+
+    def persist_state() -> None:
+        if use_gist:
+            save_session_to_gist(gist_id, gist_token, gist_key, session)
+        else:
+            save_session_to_cache(session, cache_key)
+
     acc = active_account(session)
     exp_ts = parse_expiry_epoch(acc.get("access_token_expires_at"))
     needs_refresh = exp_ts is None or exp_ts < (target_ts + 180.0) or dry_run or not immediate
 
-    deferred_gist_save = False
+    deferred_save = False
     if needs_refresh:
         session = refresh_ncell_session(session)
         acc = active_account(session)
         log("Ncell session token refreshed successfully.")
         if target_ts - time.time() > 15.0:
-            save_session_to_gist(gist_id, gist_token, enc_key, session)
-            log("Saved rotated encrypted session to private Gist.")
+            persist_state()
+            log(f"Saved rotated encrypted session ({mode}).")
         else:
-            deferred_gist_save = True
-            log("Target <15s away; deferring private Gist save until after dispatch.")
+            deferred_save = True
+            log(f"Target <15s away; deferring encrypted save ({mode}) until after dispatch.")
 
     try:
-        body, headers = build_subscribe_payload(acc, target_npt)
+        plan = resolve_plan_spec(acc, plan_id)
+        body, headers = build_subscribe_payload(acc, target_npt, plan)
+
         cal_time = target_ts - 6.0
         if time.time() < cal_time:
             sleep_until(cal_time)
@@ -439,7 +613,6 @@ def main() -> int:
             f"median={statistics.median(steady_ms):.1f} ms, comp={half_rtt * 1000:.1f} ms."
         )
 
-        # Ensure socket stays freshly connected if send is >3s away
         if send_ts - time.time() > 3.5:
             conn.close()
             sleep_until(send_ts - 2.5)
@@ -447,7 +620,10 @@ def main() -> int:
             conn = open_tcp_tls()
             log(f"Pre-warmed fresh TLS socket in {(time.monotonic() - t_re) * 1000:.1f} ms.")
 
-        log(f"Armed dispatch for {fmt_npt(send_ts)} +05:45 (compensated for {half_rtt * 1000:.1f} ms one-way transit).")
+        log(
+            f"Armed dispatch for {fmt_npt(send_ts)} +05:45 "
+            f"(compensated for {half_rtt * 1000:.1f} ms one-way transit)."
+        )
         sleep_until(send_ts)
 
         if dry_run:
@@ -482,9 +658,9 @@ def main() -> int:
         log(f"HTTP {resp.status} in {rtt_ms:.1f} ms | {safe_response_summary(resp_body)}")
         return 0 if 200 <= resp.status < 300 else 1
     finally:
-        if deferred_gist_save:
-            save_session_to_gist(gist_id, gist_token, enc_key, session)
-            log("Saved rotated encrypted session to private Gist (deferred).")
+        if deferred_save:
+            persist_state()
+            log(f"Saved rotated encrypted session ({mode}, deferred).")
 
 
 if __name__ == "__main__":
