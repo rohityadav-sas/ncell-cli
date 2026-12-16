@@ -447,34 +447,32 @@ fn smooth_scroll_glides_row_by_row_eases_page_jumps_and_reverses_immediately() {
     assert_eq!(steps.last().copied(), Some(1));
     assert!(!page.is_active());
 
-    // Rapid wheel burst builds inertial fling velocity that coasts and decays smoothly to rest.
-    let mut fling = SmoothScroll::default();
+    // Rapid wheel bursts stay bounded by the tight wheel queue cap without synthetic post-stop fling.
+    let mut burst = SmoothScroll::default();
     let mut now = start;
-    for _ in 0..5 {
-        fling.queue_wheel(3, now);
-        now += Duration::from_millis(20);
+    for _ in 0..7 {
+        burst.queue_wheel(3, now);
+        now += Duration::from_millis(16);
     }
-    let mut coasted = 0isize;
-    for _ in 0..80 {
-        coasted += fling.advance(now);
+    assert!(burst.pending <= SmoothScroll::WHEEL_QUEUE_CAP);
+    let mut scrolled = 0isize;
+    for _ in 0..20 {
+        scrolled += burst.advance(now);
         now += SmoothScroll::FRAME;
     }
-    assert!(
-        coasted > ScrollRate::BUDGET,
-        "expected fling to coast beyond raw wheel budget: {coasted}"
-    );
-    assert!(!fling.is_active());
+    assert_eq!(scrolled, ScrollRate::BUDGET);
+    assert!(!burst.is_active());
 
-    // Scrolling opposite cancels active fling momentum immediately.
+    // Scrolling opposite cancels active wheel momentum immediately.
     let mut rev = SmoothScroll::default();
     let mut t = start;
-    for _ in 0..5 {
+    for _ in 0..4 {
         rev.queue_wheel(3, t);
-        t += Duration::from_millis(20);
+        t += Duration::from_millis(16);
     }
-    assert!(rev.velocity > 0.0);
+    assert!(rev.pending > 0);
     rev.queue_wheel(-3, t);
-    assert!(rev.velocity == 0.0);
+    assert_eq!(rev.pending, -3);
     assert_eq!(rev.advance(t), -1);
 }
 

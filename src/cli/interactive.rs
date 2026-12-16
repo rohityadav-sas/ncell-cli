@@ -554,37 +554,20 @@ impl ScrollRate {
 }
 
 /// Smooths discrete wheel and PageUp/PageDown deltas into eased row-by-row steps
-/// with exponential-decay inertial fling after rapid swipe bursts.
+/// without adding synthetic post-stop fling beyond the queued input events.
 #[derive(Default)]
 struct SmoothScroll {
     rate: ScrollRate,
     pending: isize,
     last_tick: Option<Instant>,
-    last_wheel: Option<Instant>,
-    wheel_dir: isize,
-    streak: u8,
-    velocity: f64,
-    accum: f64,
 }
 impl SmoothScroll {
     const FRAME: Duration = Duration::from_millis(12);
-    const FLING_GAP: Duration = Duration::from_millis(85);
-    const MAX_FLING_VEL: f64 = 150.0;
-    const STOP_VEL: f64 = 10.0;
-    const DECAY_PER_SEC: f64 = 4.5;
-
-    fn clear_fling(&mut self) {
-        self.velocity = 0.0;
-        self.accum = 0.0;
-        self.streak = 0;
-        self.wheel_dir = 0;
-        self.last_wheel = None;
-    }
+    const WHEEL_QUEUE_CAP: isize = 10;
 
     fn stop(&mut self) {
         self.pending = 0;
         self.last_tick = None;
-        self.clear_fling();
     }
 
     fn reset(&mut self) {
@@ -593,7 +576,7 @@ impl SmoothScroll {
     }
 
     fn is_active(&self) -> bool {
-        self.pending != 0 || self.velocity.abs() >= Self::STOP_VEL
+        self.pending != 0
     }
 
     fn next_wait(&self, now: Instant) -> Duration {
@@ -610,49 +593,22 @@ impl SmoothScroll {
         if delta == 0 {
             return;
         }
-        if (self.pending != 0 && self.pending.signum() != delta.signum())
-            || (self.velocity != 0.0 && self.velocity.signum() != delta.signum() as f64)
-        {
+        if self.pending != 0 && self.pending.signum() != delta.signum() {
             self.pending = 0;
-            self.clear_fling();
         }
         self.pending = (self.pending + delta).clamp(-cap, cap);
     }
 
     fn queue_wheel(&mut self, delta: isize, now: Instant) {
-        if delta == 0 {
-            return;
-        }
-        let dir = delta.signum();
-        if self.wheel_dir != 0 && self.wheel_dir != dir {
+        if delta != 0 && self.pending != 0 && self.pending.signum() != delta.signum() {
             self.pending = 0;
-            self.clear_fling();
+            self.rate = ScrollRate::default();
         }
-        if let Some(prev) = self.last_wheel
-            && self.wheel_dir == dir
-            && now.duration_since(prev) < Self::FLING_GAP
-        {
-            self.streak = self.streak.saturating_add(1);
-            if self.streak >= 3 {
-                let dt = now.duration_since(prev).as_secs_f64().max(0.010);
-                let inst = (delta.abs() as f64 / dt).min(Self::MAX_FLING_VEL) * dir as f64;
-                self.velocity = (self.velocity * 0.5 + inst * 0.5)
-                    .clamp(-Self::MAX_FLING_VEL, Self::MAX_FLING_VEL);
-            }
-        } else {
-            self.streak = 1;
-            self.velocity = 0.0;
-            self.accum = 0.0;
-        }
-        self.wheel_dir = dir;
-        self.last_wheel = Some(now);
-
         let granted = self.rate.grant(delta, now);
-        self.push_delta(granted, 60);
+        self.push_delta(granted, Self::WHEEL_QUEUE_CAP);
     }
 
     fn queue_page(&mut self, delta: isize) {
-        self.clear_fling();
         self.push_delta(delta, 200);
     }
 
@@ -673,42 +629,14 @@ impl SmoothScroll {
             self.stop();
             return 0;
         }
-        let dt = match self.last_tick {
-            Some(last) => {
-                let elapsed = now.duration_since(last);
-                if elapsed < Self::FRAME {
-                    return 0;
-                }
-                elapsed.as_secs_f64().min(0.05)
-            }
-            None => Self::FRAME.as_secs_f64(),
-        };
-
-        if self.pending != 0 {
-            let step = Self::step_size(self.pending);
-            self.pending -= step;
-            self.velocity *= (-Self::DECAY_PER_SEC * dt).exp();
-            if self.velocity.abs() < Self::STOP_VEL {
-                self.velocity = 0.0;
-            }
-            self.last_tick = if self.is_active() { Some(now) } else { None };
-            return step;
+        if let Some(last) = self.last_tick
+            && now.duration_since(last) < Self::FRAME
+        {
+            return 0;
         }
-
-        self.accum += self.velocity * dt;
-        self.velocity *= (-Self::DECAY_PER_SEC * dt).exp();
-        if self.velocity.abs() < Self::STOP_VEL {
-            self.velocity = 0.0;
-            self.accum = 0.0;
-        }
-        let step = self.accum.trunc() as isize;
-        self.accum -= step as f64;
-        if !self.is_active() {
-            self.clear_fling();
-            self.last_tick = None;
-        } else {
-            self.last_tick = Some(now);
-        }
+        let step = Self::step_size(self.pending);
+        self.pending -= step;
+        self.last_tick = if self.is_active() { Some(now) } else { None };
         step
     }
 }
