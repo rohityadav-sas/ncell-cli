@@ -14,15 +14,21 @@ import setup as setup_mod
 class MidnightSubscribeTests(unittest.TestCase):
     def test_target_resolution_for_pre_and_post_midnight_kathmandu(self):
         pre = datetime(2026, 12, 16, 23, 55, 0, tzinfo=ms.NPT).timestamp()
-        t_pre = ms.resolve_target_npt(pre, immediate=False)
+        t_pre = ms.resolve_target_npt(pre, immediate=False, target_hhmm="00:00")
         self.assertEqual((t_pre.year, t_pre.month, t_pre.day), (2026, 12, 17))
         self.assertEqual((t_pre.hour, t_pre.minute, t_pre.second), (0, 0, 1))
         self.assertEqual(t_pre.microsecond, 25_000)
 
         post = datetime(2026, 12, 17, 0, 0, 4, tzinfo=ms.NPT).timestamp()
-        t_post = ms.resolve_target_npt(post, immediate=False)
+        t_post = ms.resolve_target_npt(post, immediate=False, target_hhmm="00:00")
         self.assertEqual((t_post.year, t_post.month, t_post.day), (2026, 12, 17))
         self.assertEqual((t_post.hour, t_post.minute, t_post.second), (0, 0, 1))
+
+        am_pre = datetime(2026, 12, 17, 2, 50, 0, tzinfo=ms.NPT).timestamp()
+        t_am = ms.resolve_target_npt(am_pre, immediate=False, target_hhmm="02:55")
+        self.assertEqual((t_am.year, t_am.month, t_am.day), (2026, 12, 17))
+        self.assertEqual((t_am.hour, t_am.minute, t_am.second), (2, 55, 1))
+        self.assertEqual(t_am.microsecond, 25_000)
 
     def test_rtt_compensation_subtracts_steady_min_half_rtt_and_respects_cap(self):
         target = datetime(2026, 12, 17, 0, 0, 1, 25_000, tzinfo=ms.NPT)

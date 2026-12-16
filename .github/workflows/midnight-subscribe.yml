@@ -8,6 +8,11 @@ on:
         required: false
         type: string
         default: ''
+      target_time:
+        description: Kathmandu HH:MM or HH:MM:SS override (temporary default 02:55)
+        required: false
+        type: string
+        default: ''
       immediate:
         description: Run calibration/subscribe 5s from now instead of waiting for 00:00:01 NPT
         required: false
@@ -36,6 +41,7 @@ jobs:
       NCELL_GIST_TOKEN: ${{ secrets.NCELL_GIST_TOKEN }}
       NCELL_SESSION_KEY: ${{ secrets.NCELL_SESSION_KEY }}
       NCELL_PLAN_ID: ${{ inputs.plan_id || vars.NCELL_PLAN_ID || '1225' }}
+      NCELL_TARGET_TIME: ${{ inputs.target_time || vars.NCELL_TARGET_TIME || '02:55' }}
       IMMEDIATE: ${{ inputs.immediate }}
       DRY_RUN: ${{ inputs.dry_run }}
     steps:

@@ -48,9 +48,10 @@ BUILTIN_PLANS = {
     }
 }
 
-TARGET_SECOND_OFFSET = 1.025  # Target server-side arrival: 00:00:01.025 +05:45
+DEFAULT_TARGET_HHMM = "02:55"
+TARGET_SECOND_OFFSET = 1.025  # Target server-side arrival: HH:MM:01.025 +05:45
 MAX_HALF_RTT_SECS = 0.220
-MIN_SAFETY_AFTER_MIDNIGHT = 0.700  # Never send earlier than 00:00:00.700 NPT
+MIN_SAFETY_AFTER_MIDNIGHT = 0.700  # Never send earlier than HH:MM:00.700 NPT
 MAX_WAIT_SECS = 900.0
 DEFAULT_MAX_LATE_SECS = 120.0
 
@@ -84,18 +85,36 @@ def derive_cache_key(seed_secret: str) -> str:
     return hashlib.sha256(seed_secret.strip().encode("utf-8")).hexdigest()
 
 
-def resolve_target_npt(now_ts: float, immediate: bool) -> datetime:
+def parse_target_hhmm(raw: str) -> tuple[int, int, float]:
+    clean = raw.strip() or DEFAULT_TARGET_HHMM
+    parts = clean.split(":")
+    if len(parts) not in {2, 3}:
+        raise ValueError(f"Invalid target_time '{raw}'; expected HH:MM or HH:MM:SS")
+    hour, minute = int(parts[0]), int(parts[1])
+    sec = float(parts[2]) + 0.025 if len(parts) == 3 else TARGET_SECOND_OFFSET
+    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= sec < 60):
+        raise ValueError(f"Out-of-range target_time '{raw}'")
+    return hour, minute, sec
+
+
+def resolve_target_npt(
+    now_ts: float, immediate: bool, target_hhmm: str = DEFAULT_TARGET_HHMM
+) -> datetime:
     if immediate:
         return datetime.fromtimestamp(now_ts + 5.0, tz=NPT)
+    hour, minute, sec_offset = parse_target_hhmm(target_hhmm)
     now_npt = datetime.fromtimestamp(now_ts, tz=NPT)
-    midnight_today = now_npt.replace(hour=0, minute=0, second=0, microsecond=0)
-    if now_npt.hour >= 12:
-        target_midnight = midnight_today + timedelta(days=1)
-    else:
-        target_midnight = midnight_today
-    whole_secs = int(TARGET_SECOND_OFFSET)
-    micros = round((TARGET_SECOND_OFFSET - whole_secs) * 1_000_000)
-    return target_midnight + timedelta(seconds=whole_secs, microseconds=micros)
+    whole_secs = int(sec_offset)
+    micros = round((sec_offset - whole_secs) * 1_000_000)
+    candidate = now_npt.replace(hour=hour, minute=minute, second=0, microsecond=0) + timedelta(
+        seconds=whole_secs, microseconds=micros
+    )
+    diff = candidate - now_npt
+    if diff < -timedelta(hours=12):
+        candidate += timedelta(days=1)
+    elif diff > timedelta(hours=12):
+        candidate -= timedelta(days=1)
+    return candidate
 
 
 def openssl_encrypt(plaintext: str, key: str) -> str:
@@ -538,12 +557,13 @@ def main() -> int:
         )
 
     plan_id = os.environ.get("NCELL_PLAN_ID", "").strip() or DEFAULT_PLAN_ID
+    target_hhmm = os.environ.get("NCELL_TARGET_TIME", "").strip() or DEFAULT_TARGET_HHMM
     immediate = os.environ.get("IMMEDIATE", "false").lower() == "true"
     dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
     max_late_secs = float(os.environ.get("MAX_LATE_SECS", str(DEFAULT_MAX_LATE_SECS)))
 
     now_ts = time.time()
-    target_npt = resolve_target_npt(now_ts, immediate=immediate)
+    target_npt = resolve_target_npt(now_ts, immediate=immediate, target_hhmm=target_hhmm)
     target_ts = target_npt.timestamp()
     remaining = target_ts - now_ts
 
