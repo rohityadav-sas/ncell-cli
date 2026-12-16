@@ -1,6 +1,6 @@
 # Midnight Subscribe Automation
 
-Auto-subscribe to Ncell plan `1225` (or any custom `--plan <ID>`) at **`00:00:01` Kathmandu time (`+05:45`)** using GitHub Actions + `cron-job.org` — **zero credit card, zero server, and no `ncell` CLI install required**.
+Auto-subscribe to Ncell plan `1225` (or any custom `--plan <ID>`) at **`00:00:01` Kathmandu time (`+05:45`)** using GitHub Actions + `cron-job.org`.
 
 ## Setup (Under 1 Minute)
 
