@@ -372,6 +372,43 @@ def dispatch_and_watch_dry_run(repo: str, plan_id: str) -> None:
             print("  " + line[line.find("[") :])
 
 
+def build_cronjob_curl(repo: str, pat: str) -> str:
+    token = pat.strip() or "<YOUR_FINE_GRAINED_PAT>"
+    return (
+        f'curl -X POST "https://api.github.com/repos/{repo}/actions/workflows/{WORKFLOW_FILE}/dispatches" \\\n'
+        '  -H "Accept: application/vnd.github+json" \\\n'
+        f'  -H "Authorization: Bearer {token}" \\\n'
+        '  -H "X-GitHub-Api-Version: 2022-11-28" \\\n'
+        '  -H "User-Agent: ncell-midnight-trigger" \\\n'
+        '  -H "Content-Type: application/json" \\\n'
+        "  -d '{\"ref\":\"main\"}'"
+    )
+
+
+def guide_cronjob_setup(repo: str, explicit_pat: str | None) -> None:
+    print("\n=== Step 4/4: Schedule Daily Trigger on cron-job.org ===")
+    print("  1. Create a Fine-Grained PAT scoped ONLY to your fork:")
+    print("     https://github.com/settings/personal-access-tokens/new")
+    print(f"     • Repository access -> Only select repositories -> {repo}")
+    print("     • Repository permissions -> Actions -> Read and write")
+    print("     • Click Generate token and copy it.")
+    pat = (
+        explicit_pat.strip()
+        if explicit_pat is not None
+        else _read_tty_line(
+            "\nPaste that token here to craft your cURL command (or press Enter to use placeholder): "
+        ).strip()
+    )
+    curl_cmd = build_cronjob_curl(repo, pat)
+    print("\n  2. Open https://cron-job.org -> Create cronjob -> Import from cURL:")
+    print("     Copy & paste this exact command:\n")
+    print(curl_cmd)
+    print("\n  3. Set the schedule:")
+    print("     • Easy:   Every day at 23:55 (Timezone: Asia/Kathmandu)")
+    print("     • Custom: 10 18 * * *        (Timezone: UTC)")
+    print("  4. Click CREATE. Done — Ncell will auto-subscribe every midnight at 00:00:01 NPT!")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Near-zero-config setup for GitHub Actions midnight Ncell subscribe."
@@ -379,16 +416,19 @@ def main() -> int:
     parser.add_argument("--repo", help="GitHub repo (owner/name); defaults to fork or auto-forks")
     parser.add_argument("--plan", default="1225", help="Plan ID to subscribe (default: 1225)")
     parser.add_argument("--number", help="Ncell number for fresh cloud OTP login")
+    parser.add_argument("--pat", help="Fine-grained GitHub PAT for crafting the cron-job.org cURL command")
     parser.add_argument("--session", type=Path, help="Explicit local session.json path to upload")
     parser.add_argument("--use-local-session", action="store_true", help="Reuse default local session.json without OTP login")
     parser.add_argument("--skip-test", action="store_true", help="Skip immediate dry-run verification")
     args = parser.parse_args()
 
     try:
+        print("=== Step 1/4: GitHub Fork & Actions ===")
         gh_user = ensure_gh_auth()
         repo = resolve_target_repo(args.repo, gh_user)
         print(f"✓ Using GitHub repository: {repo}")
 
+        print("\n=== Step 2/4: Dedicated Ncell Session ===")
         if args.session:
             loaded = load_local_session(args.session)
             if not loaded:
@@ -402,7 +442,7 @@ def main() -> int:
         else:
             existing = load_local_session(default_session_path())
             if existing and not args.number:
-                print(f"\nFound existing local ncell session ({existing[1]}):")
+                print(f"Found existing local ncell session ({existing[1]}):")
                 print("  [1] Fresh cloud OTP login (recommended — keeps local ncell CLI separate)")
                 print(f"  [2] Reuse existing local session ({existing[1]})")
                 choice = prompt("Choose", default="1")
@@ -422,20 +462,14 @@ def main() -> int:
             run_text(["gh", "variable", "set", "NCELL_PLAN_ID", "--repo", repo, "--body", plan_id])
             print(f"✓ Set variable NCELL_PLAN_ID={plan_id} on {repo}")
 
+        print("\n=== Step 3/4: Verify Workflow ===")
         enable_actions(repo)
         if not args.skip_test:
             dispatch_and_watch_dry_run(repo, plan_id)
+        else:
+            print("  Skipped live dry-run test (--skip-test).")
 
-        print("\nLast step — daily midnight trigger at 23:55 NPT (18:10 UTC):")
-        print("  1. Create a fine-grained PAT scoped ONLY to", repo, "with `Actions: Read and write`:")
-        print("     https://github.com/settings/personal-access-tokens/new")
-        print("  2. In https://cron-job.org create a cronjob with schedule `10 18 * * *` (UTC):")
-        print(f"     Method:  POST")
-        print(f"     URL:     https://api.github.com/repos/{repo}/actions/workflows/{WORKFLOW_FILE}/dispatches")
-        print("     Headers: Accept: application/vnd.github+json")
-        print("              Authorization: Bearer <YOUR_PAT>")
-        print("              X-GitHub-Api-Version: 2022-11-28")
-        print('     Body:    {"ref":"main"}')
+        guide_cronjob_setup(repo, args.pat)
         return 0
     except Exception as err:
         print(f"Error: {err}", file=sys.stderr)

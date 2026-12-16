@@ -115,6 +115,14 @@ class MidnightSubscribeTests(unittest.TestCase):
         self.assertEqual(acc["refresh_token"], "ref")
         self.assertTrue(acc["access_token_expires_at"].startswith("2026-12-17T00:15:00"))
 
+        curl_cmd = setup_mod.build_cronjob_curl("alice/ncell-cli", "github_pat_test123")
+        self.assertIn(
+            "https://api.github.com/repos/alice/ncell-cli/actions/workflows/midnight-subscribe.yml/dispatches",
+            curl_cmd,
+        )
+        self.assertIn("Authorization: Bearer github_pat_test123", curl_cmd)
+        self.assertIn('{"ref":"main"}', curl_cmd)
+
 
 if __name__ == "__main__":
     unittest.main()
