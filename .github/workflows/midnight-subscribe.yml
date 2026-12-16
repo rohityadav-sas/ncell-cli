@@ -43,7 +43,7 @@ jobs:
         with:
           sparse-checkout: automation
       - name: Restore encrypted session state
-        if: secrets.NCELL_GIST_ID == ''
+        if: env.NCELL_GIST_ID == ''
         uses: actions/cache/restore@v4
         with:
           path: .ncell-state/session.enc
@@ -53,7 +53,7 @@ jobs:
       - name: Run RTT-compensated subscriber
         run: python3 automation/midnight_subscribe.py
       - name: Save updated encrypted session state
-        if: always() && secrets.NCELL_GIST_ID == ''
+        if: always() && env.NCELL_GIST_ID == ''
         uses: actions/cache/save@v4
         with:
           path: .ncell-state/session.enc

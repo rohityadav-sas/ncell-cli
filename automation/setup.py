@@ -323,6 +323,9 @@ def dispatch_and_watch_dry_run(repo: str, plan_id: str) -> None:
         enable_actions(repo)
         res = run_text(cmd, check=False)
     if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()
+        if "disabled" not in detail.lower() and "403" not in detail:
+            raise RuntimeError(f"{' '.join(cmd)} failed: {detail}")
         print("\nAction required once on a brand-new fork:")
         print(f"  Open https://github.com/{repo}/actions and click 'I understand my workflows, go ahead and enable them'.")
         _read_tty_line("Press Enter once enabled (or Ctrl+C to skip test): ")
