@@ -2,26 +2,29 @@
 
 Auto-subscribe to Ncell plan `1225` (or any custom `--plan <ID>`) at **`00:00:01` Kathmandu time (`+05:45`)** using GitHub Actions + `cron-job.org`.
 
-## Setup (Under 1 Minute)
+## Setup
 
 **Requirements:** Python 3 and [`gh` CLI](https://cli.github.com/).
 
 ### 1. Fork the repository
-Click **Fork** on GitHub (or let `setup.py` fork it for you), then open your fork's **Actions** tab and click **I understand my workflows, go ahead and enable them**.
+Fork [`rohityadav-sas/ncell-cli`](https://github.com/rohityadav-sas/ncell-cli) on GitHub, then open your fork's **Actions** tab and click **I understand my workflows, go ahead and enable them**.
 
 ### 2. Run `setup.py`
+Clone your fork and run the setup script with Python:
 ```sh
-curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/ncell-cli/main/automation/setup.py | python3
+git clone https://github.com/<YOUR_USERNAME>/ncell-cli
+cd ncell-cli
+python3 automation/setup.py
 ```
-*(Or run `python3 automation/setup.py` inside a local clone; pass `--plan <ID>` to pick a plan other than `1225`.)*
+*(Pass `--plan <ID>` to pick a plan other than `1225`.)*
 
 ### 3. Follow the guided prompts to finish
-`setup.py` walks you through everything interactively:
-1. Detects or forks `ncell-cli` and verifies GitHub Actions is enabled.
-2. Creates a dedicated Ncell SMS OTP login in Python (keeping any local `ncell` CLI session separate) and stores it in **1 GitHub secret** (`NCELL_SESSION`).
+`setup.py` handles everything interactively and tells you each next click:
+1. Detects your fork and checks that GitHub Actions is ready.
+2. Logs into Ncell with your mobile number + SMS OTP in Python (keeping any local `ncell` CLI session separate) and stores the `NCELL_SESSION` secret on your fork.
 3. Triggers and streams a live `dry_run=true` verification run on GitHub Actions.
-4. Prompts for your GitHub Fine-Grained PAT (`Actions: Read and write` scoped only to your fork) and prints a **ready-to-paste `curl` command**.
-5. On **[cron-job.org](https://cron-job.org)** → **Create cronjob** → **Import from cURL**, paste that `curl` command, set daily schedule to **`23:55` (`Asia/Kathmandu`)** (or `10 18 * * *` `UTC`), and save.
+4. Guides you to create a GitHub Fine-Grained PAT (`Actions: Read and write` scoped only to your fork), asks you to paste that token, and generates your ready-to-import `curl` command.
+5. Open **[cron-job.org](https://cron-job.org)** → **Create cronjob** → **Import from cURL**, paste the command `setup.py` crafted, set the daily schedule to **`23:55` (`Asia/Kathmandu`)** (or `10 18 * * *` `UTC`), and click **Create**.
 
 ---
 

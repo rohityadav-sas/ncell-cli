@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
-"""Near-zero-config plug-and-play setup for GitHub Actions midnight subscribe.
+"""Guided setup for GitHub Actions midnight subscribe on your fork.
 
-Works completely standalone (even piped via `curl -fsSL .../setup.py | python3`)
-without cloning the repository or installing the `ncell` binary:
-1. Ensures `gh` CLI is authenticated.
-2. Auto-detects your fork (or forks `rohityadav-sas/ncell-cli` cleanly).
-3. Enables GitHub Actions on the fork if needed.
-4. Performs SMS OTP login directly in Python (or optionally reuses local `session.json`).
-5. Uploads encrypted-seed `NCELL_SESSION` secret, runs a live `dry_run=true`
-   verification workflow and waits for calibration output, and prints the
-   pre-filled `cron-job.org` daily `23:55 NPT` webhook configuration.
+Requires no `ncell` binary install:
+1. Verifies your manually forked GitHub repository and `gh` authentication.
+2. Enables GitHub Actions on the fork if needed.
+3. Performs SMS OTP login directly in Python (or optionally reuses local `session.json`).
+4. Uploads `NCELL_SESSION` secret, runs a live `dry_run=true` verification,
+   and asks for your fine-grained PAT to craft the `cron-job.org` cURL command.
 """
 
 from __future__ import annotations
@@ -90,14 +87,6 @@ def prompt(label: str, default: str = "") -> str:
     suffix = f" [{default}]" if default else ""
     value = _read_tty_line(f"{label}{suffix}: ").strip()
     return value or default
-
-
-def confirm(label: str, default_yes: bool = True) -> bool:
-    hint = "Y/n" if default_yes else "y/N"
-    ans = _read_tty_line(f"{label} [{hint}]: ").strip().lower()
-    if not ans:
-        return default_yes
-    return ans in {"y", "yes"}
 
 
 def run_text(cmd: list[str], stdin_data: str | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -281,14 +270,11 @@ def resolve_target_repo(explicit: str | None, gh_user: str) -> str:
     if fork_check.returncode == 0:
         return fork_name
 
-    if confirm(f"Fork {UPSTREAM_REPO} into {fork_name} on GitHub now?", default_yes=True):
-        run_text(["gh", "repo", "fork", UPSTREAM_REPO, "--clone=false"])
-        for _ in range(10):
-            if run_text(["gh", "api", f"repos/{fork_name}"], check=False).returncode == 0:
-                return fork_name
-            time.sleep(1.5)
-        return fork_name
-    raise RuntimeError("Cancelled: pass `--repo owner/name` or fork the repository first.")
+    raise RuntimeError(
+        f"Fork not found at https://github.com/{fork_name}. "
+        f"Fork https://github.com/{UPSTREAM_REPO} first, enable Workflows on your fork's Actions tab, "
+        "then re-run `python3 automation/setup.py` (or pass `--repo owner/name`)."
+    )
 
 
 def enable_actions(repo: str) -> None:
@@ -413,7 +399,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Near-zero-config setup for GitHub Actions midnight Ncell subscribe."
     )
-    parser.add_argument("--repo", help="GitHub repo (owner/name); defaults to fork or auto-forks")
+    parser.add_argument("--repo", help="GitHub repo (owner/name); defaults to cloned fork or <user>/ncell-cli")
     parser.add_argument("--plan", default="1225", help="Plan ID to subscribe (default: 1225)")
     parser.add_argument("--number", help="Ncell number for fresh cloud OTP login")
     parser.add_argument("--pat", help="Fine-grained GitHub PAT for crafting the cron-job.org cURL command")
