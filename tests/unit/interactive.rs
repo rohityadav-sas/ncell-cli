@@ -448,6 +448,36 @@ fn smooth_scroll_glides_row_by_row_eases_page_jumps_and_reverses_immediately() {
     assert!(steps[0] > 1);
     assert_eq!(steps.last().copied(), Some(1));
     assert!(!page.is_active());
+
+    // Rapid wheel burst builds inertial fling velocity that coasts and decays smoothly to rest.
+    let mut fling = SmoothScroll::default();
+    let mut now = start;
+    for _ in 0..5 {
+        fling.queue_wheel(3, now);
+        now += Duration::from_millis(20);
+    }
+    let mut coasted = 0isize;
+    for _ in 0..80 {
+        coasted += fling.advance(now);
+        now += SmoothScroll::FRAME;
+    }
+    assert!(
+        coasted > ScrollRate::BUDGET,
+        "expected fling to coast beyond raw wheel budget: {coasted}"
+    );
+    assert!(!fling.is_active());
+
+    // Scrolling opposite cancels active fling momentum immediately.
+    let mut rev = SmoothScroll::default();
+    let mut t = start;
+    for _ in 0..5 {
+        rev.queue_wheel(3, t);
+        t += Duration::from_millis(20);
+    }
+    assert!(rev.velocity > 0.0);
+    rev.queue_wheel(-3, t);
+    assert!(rev.velocity == 0.0);
+    assert_eq!(rev.advance(t), -1);
 }
 
 #[test]
