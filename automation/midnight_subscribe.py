@@ -54,6 +54,8 @@ MAX_HALF_RTT_SECS = 0.220
 MIN_SAFETY_AFTER_MIDNIGHT = 0.700  # Never send earlier than HH:MM:00.700 NPT
 MAX_WAIT_SECS = 900.0
 DEFAULT_MAX_LATE_SECS = 120.0
+DEFAULT_MAX_RETRIES = 10
+DEFAULT_RETRY_DELAY_SECS = 2.5
 
 
 def fmt_npt(epoch: float) -> str:
@@ -524,6 +526,20 @@ def sleep_until(target_ts: float) -> None:
         time.sleep(remaining if remaining <= 0.04 else min(remaining - 0.015, 1.0))
 
 
+def is_subscribe_success(status: int, raw_body: str) -> bool:
+    if not (200 <= status < 300):
+        return False
+    try:
+        parsed = json.loads(raw_body)
+    except ValueError:
+        return False
+    hdr = parsed.get("responseHeader") or {}
+    sub = parsed.get("productSubscriptionSummaryResponse") or {}
+    return hdr.get("responseDescDisplay") == "BIL1000" or (
+        str(sub.get("status") or "").strip().lower() == "success"
+    )
+
+
 def safe_response_summary(raw_body: str) -> str:
     try:
         parsed = json.loads(raw_body)
@@ -561,6 +577,10 @@ def main() -> int:
     immediate = os.environ.get("IMMEDIATE", "false").lower() == "true"
     dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
     max_late_secs = float(os.environ.get("MAX_LATE_SECS", str(DEFAULT_MAX_LATE_SECS)))
+    max_retries = max(0, int(os.environ.get("NCELL_MAX_RETRIES", str(DEFAULT_MAX_RETRIES))))
+    retry_delay = max(
+        1.0, float(os.environ.get("NCELL_RETRY_DELAY_SECS", str(DEFAULT_RETRY_DELAY_SECS)))
+    )
 
     now_ts = time.time()
     target_npt = resolve_target_npt(now_ts, immediate=immediate, target_hhmm=target_hhmm)
@@ -652,31 +672,83 @@ def main() -> int:
             log(f"DRY RUN complete (wakeup_drift={drift_ms:+.2f} ms); skipped POST /subscribe.")
             return 0
 
-        sent_wall = time.time()
-        t_send = time.monotonic()
-        retried = False
-        try:
-            conn.request("POST", SUBSCRIBE_PATH, body=body, headers=headers)
-            resp = conn.getresponse()
-            resp_body = resp.read().decode("utf-8", errors="replace")
-        except (http.client.HTTPException, OSError) as err:
-            retried = True
-            conn.close()
-            conn = open_tcp_tls()
+        total_attempts = 1 + max_retries
+        for attempt in range(1, total_attempts + 1):
+            attempt_body, attempt_headers = (
+                (body, headers)
+                if attempt == 1
+                else build_subscribe_payload(acc, datetime.now(NPT), plan)
+            )
             sent_wall = time.time()
             t_send = time.monotonic()
-            conn.request("POST", SUBSCRIBE_PATH, body=body, headers=headers)
-            resp = conn.getresponse()
-            resp_body = resp.read().decode("utf-8", errors="replace")
-            log(f"Pre-warmed socket reset ({err}); reconnected once.")
-        finally:
-            conn.close()
+            retried_socket = False
+            try:
+                if conn is None:
+                    conn = open_tcp_tls()
+                    sent_wall = time.time()
+                    t_send = time.monotonic()
+                conn.request("POST", SUBSCRIBE_PATH, body=attempt_body, headers=attempt_headers)
+                resp = conn.getresponse()
+                resp_body = resp.read().decode("utf-8", errors="replace")
+                status = resp.status
+            except (http.client.HTTPException, OSError) as err:
+                retried_socket = True
+                if conn is not None:
+                    conn.close()
+                conn = open_tcp_tls()
+                sent_wall = time.time()
+                t_send = time.monotonic()
+                conn.request("POST", SUBSCRIBE_PATH, body=attempt_body, headers=attempt_headers)
+                resp = conn.getresponse()
+                resp_body = resp.read().decode("utf-8", errors="replace")
+                status = resp.status
+                log(f"Attempt {attempt}: socket reset ({err}); reconnected once.")
+            finally:
+                if conn is not None:
+                    conn.close()
+                    conn = None
 
-        rtt_ms = (time.monotonic() - t_send) * 1000
-        drift_ms = (sent_wall - send_ts) * 1000
-        log(f"Dispatched POST /subscribe (retried={retried}, send_drift={drift_ms:+.2f} ms).", at=sent_wall)
-        log(f"HTTP {resp.status} in {rtt_ms:.1f} ms | {safe_response_summary(resp_body)}")
-        return 0 if 200 <= resp.status < 300 else 1
+            rtt_ms = (time.monotonic() - t_send) * 1000
+            if attempt == 1:
+                drift_ms = (sent_wall - send_ts) * 1000
+                log(
+                    f"Dispatched POST /subscribe (attempt 1/{total_attempts}, retried={retried_socket}, send_drift={drift_ms:+.2f} ms).",
+                    at=sent_wall,
+                )
+            else:
+                log(
+                    f"Resubscribe attempt {attempt}/{total_attempts} dispatched.",
+                    at=sent_wall,
+                )
+            log(f"HTTP {status} in {rtt_ms:.1f} ms | {safe_response_summary(resp_body)}")
+
+            if is_subscribe_success(status, resp_body):
+                return 0
+
+            if attempt >= total_attempts:
+                log(f"Subscription did not succeed after {total_attempts} attempts.")
+                return 1
+
+            next_try_at = time.time() + retry_delay
+            if status == 401:
+                try:
+                    session = refresh_ncell_session(session)
+                    acc = active_account(session)
+                    deferred_save = True
+                    log("Re-refreshed session token after HTTP 401 before retrying.")
+                except Exception as refresh_err:
+                    log(f"Token re-refresh failed ({refresh_err}); continuing retry loop.")
+
+            remaining_wait = next_try_at - time.time()
+            if remaining_wait > 1.5:
+                sleep_until(next_try_at - 1.5)
+            try:
+                conn = open_tcp_tls()
+            except OSError as conn_err:
+                conn = None
+                log(f"Next retry pre-warm failed ({conn_err}); will connect at send time.")
+            sleep_until(next_try_at)
+        return 1
     finally:
         if deferred_save:
             persist_state()

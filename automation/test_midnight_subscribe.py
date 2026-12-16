@@ -82,6 +82,19 @@ class MidnightSubscribeTests(unittest.TestCase):
         summary = ms.safe_response_summary(raw)
         self.assertIn("BIL1000", summary)
         self.assertIn("2026-12-17T00:00:01.045", summary)
+        self.assertTrue(ms.is_subscribe_success(200, raw))
+        self.assertFalse(
+            ms.is_subscribe_success(
+                400,
+                '{"responseHeader":{"responseCode":"07","responseDescDisplay":"PSU2003"},"productSubscriptionSummaryResponse":{"status":"error"}}',
+            )
+        )
+        self.assertFalse(
+            ms.is_subscribe_success(
+                200,
+                '{"responseHeader":{"responseCode":"07","responseDescDisplay":"PSU2001"},"productSubscriptionSummaryResponse":{"status":"error"}}',
+            )
+        )
 
     def test_setup_number_normalization_and_session_builder(self):
         self.assertEqual(setup_mod.normalize_number("+977 980-000-0001"), "9800000001")
