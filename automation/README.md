@@ -4,8 +4,6 @@ Auto-subscribe to Ncell plan `1225` (`FREE 100MB_NcellApp`) at **`00:00:01` Kath
 
 ## Setup
 
-**Requirements:** Python 3 only (uses built-in standard library — no `gh` CLI or extra packages required).
-
 ### 1. Fork the repository
 Fork [`rohityadav-sas/ncell-cli`](https://github.com/rohityadav-sas/ncell-cli) on GitHub, then open your fork's **Actions** tab and click **I understand my workflows, go ahead and enable them**.
 
