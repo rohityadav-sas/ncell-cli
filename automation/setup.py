@@ -58,29 +58,31 @@ def _read_tty_line(label: str, secret: bool = False) -> str:
     if sys.stdin.isatty():
         return getpass.getpass(label) if secret else input(label)
     if os.name == "posix":
-        with open("/dev/tty", "r+", encoding="utf-8") as tty:
-            tty.write(label)
-            tty.flush()
+        with (
+            open("/dev/tty", "r", encoding="utf-8") as tty_in,
+            open("/dev/tty", "w", encoding="utf-8") as tty_out,
+        ):
+            tty_out.write(label)
+            tty_out.flush()
             if secret:
-                # Fallback when piped: echo warning avoided if termios unavailable.
                 try:
                     import termios
 
-                    fd = tty.fileno()
+                    fd = tty_in.fileno()
                     old = termios.tcgetattr(fd)
                     new = termios.tcgetattr(fd)
                     new[3] &= ~termios.ECHO
                     try:
                         termios.tcsetattr(fd, termios.TCSADRAIN, new)
-                        line = tty.readline()
+                        line = tty_in.readline()
                     finally:
                         termios.tcsetattr(fd, termios.TCSADRAIN, old)
-                    tty.write("\n")
-                    tty.flush()
+                    tty_out.write("\n")
+                    tty_out.flush()
                     return line.rstrip("\r\n")
                 except Exception:
-                    return tty.readline().rstrip("\r\n")
-            return tty.readline().rstrip("\r\n")
+                    return tty_in.readline().rstrip("\r\n")
+            return tty_in.readline().rstrip("\r\n")
     return input(label)
 
 
@@ -251,7 +253,12 @@ def ensure_gh_auth() -> str:
         )
     if run_text(["gh", "auth", "status"], check=False).returncode != 0:
         print("→ Not logged in to GitHub CLI. Starting `gh auth login`...")
-        if subprocess.run(["gh", "auth", "login"]).returncode != 0:
+        if not sys.stdin.isatty() and os.name == "posix":
+            with open("/dev/tty", "rb") as tty_in:
+                rc = subprocess.run(["gh", "auth", "login"], stdin=tty_in).returncode
+        else:
+            rc = subprocess.run(["gh", "auth", "login"]).returncode
+        if rc != 0:
             raise RuntimeError("GitHub login failed.")
     return run_text(["gh", "api", "user", "--jq", ".login"]).stdout.strip()
 
