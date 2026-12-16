@@ -4,6 +4,7 @@ version = "0.6.3"
 edition = "2024"
 description = "Cross-platform Ncell CLI for OTP login, balances, plans and free SMS"
 license = "MIT"
+publish = false
 repository = "https://github.com/rohityadav-sas/ncell-cli"
 homepage = "https://rohityadav-sas.github.io/ncell-cli/"
 readme = "README.md"

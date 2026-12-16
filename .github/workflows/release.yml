@@ -10,10 +10,6 @@ on:
       source-ref:
         description: Source commit override for an existing release
         required: false
-      full:
-        description: Run publish too (only for real releases, never for rebuilds)
-        required: false
-        default: 'false'
 permissions:
   contents: write
 jobs:
@@ -76,41 +72,3 @@ jobs:
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -Fxq "$asset"; then
             gh release upload "$TAG" "$asset" --repo "$GITHUB_REPOSITORY"
           fi
-  publish-crates:
-    # Upload the release to crates.io right after the binaries build.
-    # Versions already on the registry are skipped, and a dry run passes
-    # before the real upload, so re-running is always safe.
-    # Manual rebuild dispatches are excluded without full=true.
-    needs: [build]
-    if: github.event_name == 'release' || (inputs.full == 'true' && inputs.source-ref == '')
-    runs-on: ubuntu-latest
-    env:
-      TAG: ${{ inputs.tag || github.ref_name }}
-      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ inputs.tag || github.ref_name }}
-      - name: Install pinned Rust toolchain
-        shell: bash
-        run: rustup show active-toolchain || rustup toolchain install
-      - name: Require the publish token
-        run: |
-          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
-            echo "::error::CARGO_REGISTRY_TOKEN secret is not set. Add a crates.io token to the repository Actions secrets."
-            exit 1
-          fi
-      - name: Skip versions already on crates.io
-        id: check
-        run: |
-          version="${TAG#v}"
-          if curl -fsSL --max-time 30 "https://crates.io/api/v1/crates/ncell-cli/${version}/download" -o /dev/null; then
-            echo "published=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "published=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Publish to crates.io
-        if: steps.check.outputs.published != 'true'
-        # The dry run already compiled and verified the package, so the real
-        # upload skips a second identical verification build.
-        run: cargo publish --locked --dry-run && cargo publish --locked --no-verify
