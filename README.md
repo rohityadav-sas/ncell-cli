@@ -36,7 +36,6 @@ ncell -U
 
 ```sh
 ncell plans search "SMS" --sort price
-ncell plans 1256
 ```
 
 ### Output
