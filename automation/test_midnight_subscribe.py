@@ -93,6 +93,10 @@ class MidnightSubscribeTests(unittest.TestCase):
         self.assertIn("BIL1000", summary)
         self.assertIn("2026-12-17T00:00:01.045", summary)
         self.assertTrue(ms.is_subscribe_success(200, raw))
+        self.assertEqual(
+            [ms.retry_wait_secs(i) for i in range(1, ms.DEFAULT_MAX_RETRIES + 1)],
+            [5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0],
+        )
         self.assertFalse(
             ms.is_subscribe_success(
                 400,

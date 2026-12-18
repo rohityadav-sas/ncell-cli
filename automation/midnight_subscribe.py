@@ -49,7 +49,12 @@ MIN_SAFETY_AFTER_MIDNIGHT = 0.700  # Never send earlier than HH:MM:00.700 NPT
 MAX_WAIT_SECS = 900.0
 DEFAULT_MAX_LATE_SECS = 120.0
 DEFAULT_MAX_RETRIES = 10
-DEFAULT_RETRY_DELAY_SECS = 2.5
+DEFAULT_RETRY_STEP_SECS = 5.0
+
+
+def retry_wait_secs(failed_attempt: int, base_step: float = DEFAULT_RETRY_STEP_SECS) -> float:
+    """Progressive wait: 5s after 1st failure, +5s per subsequent failure."""
+    return max(1.0, base_step) * max(1, failed_attempt)
 
 
 def fmt_npt(epoch: float) -> str:
@@ -488,8 +493,8 @@ def main() -> int:
     dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
     max_late_secs = float(os.environ.get("MAX_LATE_SECS", str(DEFAULT_MAX_LATE_SECS)))
     max_retries = max(0, int(os.environ.get("NCELL_MAX_RETRIES", str(DEFAULT_MAX_RETRIES))))
-    retry_delay = max(
-        1.0, float(os.environ.get("NCELL_RETRY_DELAY_SECS", str(DEFAULT_RETRY_DELAY_SECS)))
+    retry_step = max(
+        1.0, float(os.environ.get("NCELL_RETRY_DELAY_SECS", str(DEFAULT_RETRY_STEP_SECS)))
     )
 
     now_ts = time.time()
@@ -638,7 +643,9 @@ def main() -> int:
                 log(f"Subscription did not succeed after {total_attempts} attempts.")
                 return 1
 
-            next_try_at = time.time() + retry_delay
+            wait_secs = retry_wait_secs(attempt, retry_step)
+            log(f"Waiting {wait_secs:.0f}s before retry {attempt}/{max_retries}...")
+            next_try_at = time.time() + wait_secs
             if status == 401:
                 try:
                     session = refresh_ncell_session(session)
