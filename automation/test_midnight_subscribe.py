@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import midnight_subscribe as ms
 import setup as setup_mod
@@ -62,6 +63,20 @@ class MidnightSubscribeTests(unittest.TestCase):
             seed_2 = '{"active":"9800000001","accounts":[{"msisdn":"9800000001","device_id":"d2","access_token":"a_new","refresh_token":"r_new"}]}'
             reset, _ = ms.load_session_with_cache(seed_2, state)
             self.assertEqual(reset["accounts"][0]["refresh_token"], "r_new")
+
+    def test_invalid_cache_encoding_falls_back_to_seed(self):
+        seed = '{"active":"98","accounts":[{"msisdn":"98"}]}'
+        expected = (json.loads(seed), ms.derive_cache_key(seed))
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "session.enc"
+            state.write_bytes(b"cached")
+            with patch.object(ms.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                run.return_value.stdout = b"\xbf"
+                self.assertEqual(ms.load_session_with_cache(seed, state), expected)
+
+            state.write_bytes(b"\xff")
+            self.assertEqual(ms.load_session_with_cache(seed, state), expected)
 
     def test_builtin_plan_and_safe_response_summary(self):
         body, headers = ms.build_subscribe_payload(

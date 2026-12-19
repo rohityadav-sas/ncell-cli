@@ -225,15 +225,14 @@ def load_session_with_cache(
     mask_account_secrets(seed_session)
     cache_key = derive_cache_key(seed_json)
     if state_path.is_file():
-        ciphertext = state_path.read_text(encoding="utf-8").strip()
-        if ciphertext:
-            try:
+        try:
+            ciphertext = state_path.read_text(encoding="ascii").strip()
+            if ciphertext:
                 cached = json.loads(openssl_decrypt(ciphertext, cache_key))
                 mask_account_secrets(cached)
                 return cached, cache_key
-            except (RuntimeError, json.JSONDecodeError):
-                # Re-seeded NCELL_SESSION changes the derived key cleanly.
-                log("Cached encrypted state did not match current NCELL_SESSION; using fresh secret.")
+        except (RuntimeError, UnicodeError, json.JSONDecodeError):
+            log("Could not read encrypted cache; using NCELL_SESSION.")
     return seed_session, cache_key
 
 
