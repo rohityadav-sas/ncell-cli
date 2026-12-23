@@ -42,7 +42,6 @@ jobs:
       NCELL_SESSION_KEY: ${{ secrets.NCELL_SESSION_KEY }}
       NCELL_TARGET_TIME_INPUT: ${{ inputs.target_time }}
       NCELL_TARGET_TIME: ${{ inputs.target_time || vars.NCELL_TARGET_TIME || '00:00' }}
-      NCELL_EXPORT_SESSION_DIR: ${{ runner.temp }}/ncell-config
       IMMEDIATE: ${{ inputs.immediate }}
       DRY_RUN: ${{ inputs.dry_run }}
       RUN_GAME: ${{ inputs.run_game }}
@@ -60,6 +59,8 @@ jobs:
             ncell-state-
       - name: Run RTT-compensated subscriber
         id: subscribe
+        env:
+          NCELL_EXPORT_SESSION_DIR: ${{ runner.temp }}/ncell-config
         run: python3 automation/midnight_subscribe.py
       - name: Install ncell CLI (prebuilt release)
         if: env.DRY_RUN != 'true' && env.RUN_GAME != 'false'
@@ -91,6 +92,8 @@ jobs:
           echo "[$(TZ=Asia/Kathmandu date '+%Y-%m-%d %H:%M:%S +05:45')] Completed automation/game.ncell."
       - name: Sync updated session back to encrypted state
         if: always() && env.DRY_RUN != 'true' && steps.subscribe.outcome == 'success'
+        env:
+          NCELL_EXPORT_SESSION_DIR: ${{ runner.temp }}/ncell-config
         run: python3 automation/midnight_subscribe.py --sync-session
       - name: Save updated encrypted session state
         if: always() && env.NCELL_GIST_ID == ''
