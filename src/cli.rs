@@ -4,8 +4,8 @@ mod script;
 use clap::builder::styling::{AnsiColor, Style};
 use clap::{Parser, Subcommand};
 use extra::{
-    GiftCommand, HistoryCommand, RechargeCommand, RewardzCommand, SaapatiCommand, SimCommand,
-    TransferCommand, UsageCommand,
+    GiftCommand, HistoryCommand, RechargeCommand, RewardzCommand, RoamingCommand, SaapatiCommand,
+    ShakeCommand, SimCommand, TransferCommand, UsageCommand,
 };
 use ncell_cli::{
     api::{CATEGORY_TTL_SECS, Client},
@@ -143,6 +143,16 @@ enum Command {
     },
     /// Find Ncell Center locations
     Centers { query: Option<String> },
+    /// International roaming countries and tariffs
+    Roaming {
+        #[command(subcommand)]
+        action: RoamingCommand,
+    },
+    /// Shake & Win surprise offers
+    Shake {
+        #[command(subcommand)]
+        action: Option<ShakeCommand>,
+    },
     /// Open documentation
     Docs,
     /// Check for updates and install the latest release
@@ -161,8 +171,28 @@ enum AccountCommand {
     Remove { number: String },
     /// List saved accounts
     List,
-    /// Switch to a saved account
+    /// Switch to a saved or server-linked secondary account
     Switch { number: String },
+    /// List primary and server-linked secondary numbers
+    Linked,
+    /// Link a secondary/supplementary Ncell number
+    Link {
+        number: String,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Unlink a secondary/supplementary Ncell number
+    Unlink {
+        number: String,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Rename your account display nickname
+    Rename { name: String },
 }
 
 #[derive(clap::Args, Clone)]
@@ -193,6 +223,10 @@ enum PlanCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// List server-synced favorite plans
+    Favorites,
+    /// Toggle a plan as favorite by ID
+    Favorite { id: String },
 }
 
 #[derive(Subcommand, Clone)]
@@ -296,10 +330,19 @@ fn validate_args(args: &Args) -> std::result::Result<(), String> {
             action:
                 AccountCommand::Add { number, .. }
                 | AccountCommand::Remove { number }
-                | AccountCommand::Switch { number },
+                | AccountCommand::Switch { number }
+                | AccountCommand::Link { number, .. }
+                | AccountCommand::Unlink { number, .. },
         } => {
             normalize_number(number).map_err(|e| e.to_string())?;
         }
+        Command::Account {
+            action: AccountCommand::Rename { name },
+        } => non_empty_arg(name, "Account name cannot be empty")?,
+        Command::Plans {
+            action: Some(PlanCommand::Favorite { id }),
+            ..
+        } => non_empty_arg(id, "Plan ID cannot be empty")?,
         Command::Sms {
             action: SmsCommand::SendFree { number, text },
         } => {
@@ -489,6 +532,8 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
         }
         Command::Rewardz { action } => return extra::handle_rewardz(runtime, action, args.json),
         Command::Centers { query } => return extra::handle_centers(runtime, query, args.json),
+        Command::Roaming { action } => return extra::handle_roaming(runtime, action, args.json),
+        Command::Shake { action } => return extra::handle_shake(runtime, action, args.json),
         Command::Game { action } => {
             let game = runtime.game()?;
             let scratch = matches!(action, GameCommand::Scratch(_));
@@ -970,11 +1015,142 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
                 }
                 AccountCommand::Switch { number } => {
                     let number = normalize_number(&number)?;
-                    store.update(|s| s.switch(&number))?;
+                    if store.update(|s| s.switch(&number)).is_ok() {
+                        output(
+                            args.json,
+                            json!({"active_account": number, "source": "local"}),
+                            format!("Switched to {number}."),
+                        );
+                    } else {
+                        drop(store);
+                        let (dev_id, resp) =
+                            authenticated(runtime.client()?, |client, account, device_id| {
+                                let r = client.switch_number(
+                                    &account.msisdn,
+                                    &account.access_token,
+                                    device_id,
+                                    &account.msisdn,
+                                    &number,
+                                )?;
+                                Ok((device_id.to_owned(), r))
+                            })?;
+                        let access = resp["accessToken"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .ok_or(Error::InvalidResponse)?;
+                        let refresh = resp["refreshToken"].as_str().map(str::to_owned);
+                        let now = chrono::Utc::now();
+                        let store = FileStore::new()?;
+                        let switched = Account {
+                            msisdn: number.clone(),
+                            device_id: dev_id,
+                            access_token: access.to_owned(),
+                            refresh_token: refresh,
+                            token_saved_at: Some(now),
+                            access_token_expires_at: None,
+                            authenticated_at: now,
+                        };
+                        store.update(|s| {
+                            s.save_account(switched, true);
+                            Ok(())
+                        })?;
+                        output(
+                            args.json,
+                            json!({"active_account": number, "source": "server_switch"}),
+                            format!("Switched to linked secondary account {number}."),
+                        );
+                    }
+                }
+                AccountCommand::Linked => {
+                    drop(store);
+                    let (active_msisdn, profile) =
+                        authenticated(runtime.client()?, |client, account, _| {
+                            Ok((
+                                account.msisdn.clone(),
+                                client.profile(&account.msisdn, &account.access_token)?,
+                            ))
+                        })?;
+                    extra::print_linked_accounts(&active_msisdn, &profile, args.json);
+                }
+                AccountCommand::Link {
+                    number,
+                    yes,
+                    dry_run,
+                } => {
+                    drop(store);
+                    let target = normalize_number(&number)?;
+                    if dry_run {
+                        output(
+                            args.json,
+                            json!({"dry_run": true, "action": "account_link", "number": target}),
+                            format!("Would link secondary number {target}."),
+                        );
+                        return Ok(());
+                    }
+                    confirm_action(
+                        &format!("Link secondary number {target}? [y/N] "),
+                        yes,
+                        "Refusing to link secondary number without --yes in non-interactive mode",
+                        "Account link cancelled",
+                    )?;
+                    let resp = authenticated(runtime.client()?, |client, account, device_id| {
+                        client.add_supplementary_number(
+                            &account.msisdn,
+                            &account.access_token,
+                            device_id,
+                            &target,
+                        )
+                    })?;
                     output(
                         args.json,
-                        json!({"active_account":number}),
-                        format!("Switched to {number}."),
+                        resp,
+                        format!("Requested linking secondary number {target}."),
+                    );
+                }
+                AccountCommand::Unlink {
+                    number,
+                    yes,
+                    dry_run,
+                } => {
+                    drop(store);
+                    let target = normalize_number(&number)?;
+                    if dry_run {
+                        output(
+                            args.json,
+                            json!({"dry_run": true, "action": "account_unlink", "number": target}),
+                            format!("Would unlink secondary number {target}."),
+                        );
+                        return Ok(());
+                    }
+                    confirm_action(
+                        &format!("Unlink secondary number {target}? [y/N] "),
+                        yes,
+                        "Refusing to unlink secondary number without --yes in non-interactive mode",
+                        "Account unlink cancelled",
+                    )?;
+                    let resp = authenticated(runtime.client()?, |client, account, _| {
+                        client.delete_supplementary_number(
+                            &account.msisdn,
+                            &account.access_token,
+                            &target,
+                        )
+                    })?;
+                    output(
+                        args.json,
+                        resp,
+                        format!("Unlinked secondary number {target}."),
+                    );
+                }
+                AccountCommand::Rename { name } => {
+                    drop(store);
+                    let trimmed = name.trim().to_owned();
+                    let resp = authenticated(runtime.client()?, |client, account, _| {
+                        client.edit_account_name(&account.msisdn, &account.access_token, &trimmed)
+                    })?;
+                    output(
+                        args.json,
+                        resp,
+                        format!("Updated account name to '{trimmed}'."),
                     );
                 }
             }
@@ -1007,6 +1183,11 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
         }
         Command::Logout => {
             let store = FileStore::new()?;
+            if let Ok(Some(acc)) = store.load().map(|s| s.and_then(|s| s.account().cloned()))
+                && let Ok(client) = runtime.client()
+            {
+                let _ = client.logout_remote(&acc.access_token);
+            }
             let active = store.update(|session| {
                 session.logout();
                 Ok(session.active.clone())
@@ -1015,6 +1196,48 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
                 args.json,
                 json!({"account_removed": true, "active_account": active}),
                 "Active account removed. Run ncell account list to see remaining accounts.",
+            );
+        }
+        Command::Plans {
+            action: Some(PlanCommand::Favorites),
+            ..
+        } => {
+            let resp = authenticated(runtime.client()?, |client, account, _| {
+                client.favorites(&account.msisdn, &account.access_token)
+            })?;
+            extra::print_favorite_plans(&resp, args.json);
+        }
+        Command::Plans {
+            action: Some(PlanCommand::Favorite { id }),
+            options: PlanOptions { refresh, .. },
+            ..
+        } => {
+            let show_progress = !args.json && io::stderr().is_terminal();
+            let (name, resp) = authenticated(runtime.client()?, |client, account, _| {
+                let catalog = load_plans_catalog(
+                    client,
+                    &account.msisdn,
+                    &account.access_token,
+                    refresh,
+                    show_progress,
+                    "Loading plans",
+                )?;
+                let plan = catalog["availablePackages"]
+                    .as_array()
+                    .ok_or(Error::InvalidResponse)?
+                    .iter()
+                    .chain(catalog["bestOffers"].as_array().into_iter().flatten())
+                    .find(|plan| plan_id_matches(&plan["id"], &id))
+                    .cloned()
+                    .ok_or(Error::InvalidInput("Plan ID not found"))?;
+                let label = text(&plan["displayInfo"]["displayName"]).trim().to_owned();
+                let resp = client.toggle_favorite(&account.msisdn, &account.access_token, &plan)?;
+                Ok((label, resp))
+            })?;
+            output(
+                args.json,
+                resp,
+                format!("Toggled favorite for '{name}' (ID {id})."),
             );
         }
         Command::Plans {

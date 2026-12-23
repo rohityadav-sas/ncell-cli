@@ -62,6 +62,7 @@ fn dry_run_and_non_tty_safety_and_script_execution_work_via_binary() {
     // Help renders cleanly for all new command groups
     for sub in [
         "sim", "usage", "history", "saapati", "transfer", "gift", "recharge", "rewardz", "centers",
+        "roaming", "shake",
     ] {
         let help = sb.cli().args([sub, "--help"]).output().unwrap();
         assert!(help.status.success(), "{sub} --help failed");

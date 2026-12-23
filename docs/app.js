@@ -120,7 +120,7 @@
 
   /* ---------- Syntax colors (text nodes preserve copy and search text) ---------- */
   const commandWords = new Set(
-    'ncell npm npx install add login logout status remaining balance profile account list switch remove plans search subscribe sms send-free game check-in claim-task math scratch spin runner ranks sim services unsubscribe payg block enable disable usage details history packs recharge transfer missed-calls saapati apply send request requests respond accept reject gift vouchers activate info card online rewardz offers redeem expiring centers script create edit delete run docs update help'.split(
+    'ncell npm npx install add login logout status remaining balance profile account list switch remove plans search subscribe sms send-free game check-in claim-task math scratch spin runner ranks sim services unsubscribe payg block enable disable usage details history packs recharge transfer missed-calls saapati apply send request requests respond accept reject gift vouchers activate info card online rewardz offers redeem expiring centers roaming shake claim script create edit delete run docs update help'.split(
       ' ',
     ),
   );

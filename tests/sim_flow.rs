@@ -197,13 +197,19 @@ fn sim_block_and_centers_flow() {
         .mock("POST", "/v1.0/complaintmgt/trouble-ticket")
         .match_body(Matcher::PartialJson(json!({
             "createTroubleTicketUIRequest": {
+                "subsNumber": "9800000000",
                 "subsLevel": "PREPAID",
                 "srid": "SR-42",
                 "serviceTitle": "SIM Block/UnBlock",
                 "serviceContent": "Lost phone",
-                "documentType": "Citizenship",
-                "documentId": "12345",
-                "contactPhone1": "9811111111"
+                "document_type": "Citizenship",
+                "document_id": "12345",
+                "contactPhone1": "9811111111",
+                "location": {"latitude": "", "longitude": ""}
+            },
+            "requestHeader": {
+                "deviceId": "dev1",
+                "deviceModel": "Android"
             }
         })))
         .with_status(200)
@@ -228,7 +234,7 @@ fn sim_block_and_centers_flow() {
         )
         .create();
 
-    let sr = client.query_sr_types("9800000000", "tok").unwrap();
+    let sr = client.query_sr_types("9800000000", "tok", "dev1").unwrap();
     assert_eq!(sr["srTypeList"][0]["srId"], "SR-42");
     let profile = json!({
         "subscriberDetail": {"firstName": "Ram", "lastName": "Thapa", "email": "ram@example.com"},
@@ -238,6 +244,7 @@ fn sim_block_and_centers_flow() {
         .submit_sim_block(
             "9800000000",
             "tok",
+            "dev1",
             &profile,
             "SR-42",
             &SimBlockRequest {
@@ -256,4 +263,204 @@ fn sim_block_and_centers_flow() {
     sr_mock.assert();
     ticket_mock.assert();
     centers_mock.assert();
+}
+
+#[test]
+fn sim_dnd_and_pin_puk_flow() {
+    let mut server = Server::new();
+    let client = Client::with_base_url(&server.url()).unwrap();
+
+    let status_mock = server
+        .mock("POST", "/v1.0/dvasmgt/query/global-dnd/status")
+        .match_body(Matcher::PartialJson(json!({ "msisdn": "9800000000" })))
+        .with_status(200)
+        .with_body(
+            json!({
+                "responseHeader": {"responseCode": "200"},
+                "dndMode": false
+            })
+            .to_string(),
+        )
+        .create();
+    let add_mock = server
+        .mock("POST", "/v1.0/dvasmgt/add/global-dnd")
+        .match_body(Matcher::PartialJson(json!({
+            "addDNDRequest": {
+                "msisdn": "9800000000",
+                "operatorId": 2,
+                "status": "1",
+                "reason": "MSISDN Add to global DND"
+            }
+        })))
+        .with_status(200)
+        .with_body(json!({"responseHeader": {"responseCode": "200"}}).to_string())
+        .create();
+    let del_mock = server
+        .mock("POST", "/v1.0/dvasmgt/delete/global-dnd")
+        .match_body(Matcher::PartialJson(json!({
+            "deleteDNDRequest": { "msisdn": "9800000000" }
+        })))
+        .with_status(200)
+        .with_body(json!({"responseHeader": {"responseCode": "200"}}).to_string())
+        .create();
+    let instr_mock = server
+        .mock("POST", "/v1.0/subscribermgt/pin-puk/instructions-view")
+        .with_status(200)
+        .with_body(
+            json!({
+                "responseHeader": {"responseCode": "200"},
+                "PinPukDetailResponse": {
+                    "uploadedTitleDetail": {"contentEnglish": "How to change PIN/PUK"},
+                    "uploadedInstructionsList": [
+                        {"contentEnglish": "Dial **04*OLD_PIN*NEW_PIN*NEW_PIN#"}
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .create();
+
+    let st = client.dnd_status("9800000000", "tok").unwrap();
+    assert_eq!(st["dndMode"], false);
+    client.set_dnd_enabled("9800000000", "tok", true).unwrap();
+    client.set_dnd_enabled("9800000000", "tok", false).unwrap();
+    let ins = client.pin_puk_instructions("9800000000", "tok").unwrap();
+    assert_eq!(
+        ins["uploadedTitleDetail"]["contentEnglish"],
+        "How to change PIN/PUK"
+    );
+
+    status_mock.assert();
+    add_mock.assert();
+    del_mock.assert();
+    instr_mock.assert();
+}
+
+#[test]
+fn secondary_accounts_volte_favorites_tickets_roaming_and_zero_balance_flow() {
+    let mut server = Server::new();
+    let client = Client::with_base_url(&server.url()).unwrap();
+
+    let switch_mock = server
+        .mock("POST", "/v1.0/user/number/change")
+        .match_body(Matcher::PartialJson(json!({
+            "numberChangeRequest": {
+                "deviceId": "dev-1",
+                "primaryNumber": "9829493372",
+                "fromNumber": "9829493372",
+                "toNumber": "9821808283"
+            }
+        })))
+        .with_status(200)
+        .with_body(
+            json!({
+                "responseHeader": {"responseCode": "200"},
+                "numberChangeResponse": {
+                    "msisdn": "9821808283",
+                    "accessToken": "new-tok",
+                    "refreshToken": "new-ref"
+                }
+            })
+            .to_string(),
+        )
+        .create();
+    let link_mock = server
+        .mock("POST", "/v1.0/subscriber/supplementary/number/add")
+        .match_body(Matcher::PartialJson(json!({
+            "supplementaryNumberRequest": {
+                "msisdn": "9829493372",
+                "supplementaryNum": "9821808283",
+                "action": "ADD_NEW_SIM"
+            }
+        })))
+        .with_status(200)
+        .with_body(json!({"responseHeader": {"responseCode": "200"}}).to_string())
+        .create();
+    let unlink_mock = server
+        .mock("POST", "/v1.0/subscribermgt/supplementary/number/delete")
+        .match_body(Matcher::PartialJson(json!({
+            "deleteSupplementaryNumberRequest": { "supplementaryNum": "9821808283" }
+        })))
+        .with_status(200)
+        .with_body(json!({"responseHeader": {"responseCode": "200"}}).to_string())
+        .create();
+    let rename_mock = server
+        .mock("POST", "/v1.0/subscriber/account-name/update")
+        .match_body(Matcher::PartialJson(json!({
+            "editAccountNameRequest": { "msisdn": "9829493372", "accountName": "Rohit" }
+        })))
+        .with_status(200)
+        .with_body(json!({"responseHeader": {"responseCode": "200"}}).to_string())
+        .create();
+    let volte_mock = server
+        .mock("POST", "/v1.0/simtypemgt/volte/eligibility")
+        .with_status(200)
+        .with_body(
+            json!({"responseHeader": {"responseCode": "200"}, "voLteEligible": true}).to_string(),
+        )
+        .create();
+    let fav_mock = server
+        .mock("POST", "/v1.0/favorite/fetch")
+        .with_status(200)
+        .with_body(
+            json!({"responseHeader": {"responseCode": "200"}, "favoriteProductList": []})
+                .to_string(),
+        )
+        .create();
+    let tickets_mock = server
+        .mock("POST", "/v1.0/complaintmgt/trouble-ticket/query-list")
+        .with_status(200)
+        .with_body(
+            json!({"responseHeader": {"responseCode": "200"}, "troubleTicketList": []}).to_string(),
+        )
+        .create();
+    let zb_mock = server
+        .mock("POST", "/v1.0/paymentmgt/zero-balance/claim/eligibility")
+        .with_status(200)
+        .with_body(
+            json!({"responseHeader": {"responseCode": "200"}, "eligible": false}).to_string(),
+        )
+        .create();
+    let roam_mock = server
+        .mock("POST", "/v1.0/query/countries")
+        .with_status(200)
+        .with_body(json!({"responseHeader": {"responseCode": "200"}, "countryList": [{"countryId": "91", "countryName": "India"}]}).to_string())
+        .create();
+
+    let sw = client
+        .switch_number("9829493372", "tok", "dev-1", "9829493372", "9821808283")
+        .unwrap();
+    assert_eq!(sw["accessToken"], "new-tok");
+    client
+        .add_supplementary_number("9829493372", "tok", "dev-1", "9821808283")
+        .unwrap();
+    client
+        .delete_supplementary_number("9829493372", "tok", "9821808283")
+        .unwrap();
+    client
+        .edit_account_name("9829493372", "tok", "Rohit")
+        .unwrap();
+    assert_eq!(
+        client.volte_eligibility("9829493372", "tok").unwrap()["voLteEligible"],
+        true
+    );
+    client.favorites("9829493372", "tok").unwrap();
+    client.trouble_tickets("9829493372", "tok").unwrap();
+    client
+        .zero_balance_eligibility("9829493372", "tok")
+        .unwrap();
+    let rc = client
+        .roaming_countries("9829493372", "tok", "Education", "PREPAID")
+        .unwrap();
+    assert_eq!(rc["countryList"][0]["countryName"], "India");
+
+    switch_mock.assert();
+    link_mock.assert();
+    unlink_mock.assert();
+    rename_mock.assert();
+    volte_mock.assert();
+    fav_mock.assert();
+    tickets_mock.assert();
+    zb_mock.assert();
+    roam_mock.assert();
 }

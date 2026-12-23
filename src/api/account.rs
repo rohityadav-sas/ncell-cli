@@ -72,11 +72,71 @@ impl Client {
         device_id: &str,
         plan: &Value,
     ) -> Result<Value> {
-        let code = required_text(&plan["techInfo"]["subscriptionCode"])?;
-        let name = required_text(&plan["ncellName"])?;
-        let price = plan["productOfferingPrice"]["price"]
+        self.subscribe_with_options(
+            msisdn,
+            token,
+            device_id,
+            plan,
+            "APP",
+            "00000000000000000",
+            None,
+            0,
+            "",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn subscribe_with_options(
+        &self,
+        msisdn: &str,
+        token: &str,
+        device_id: &str,
+        plan: &Value,
+        medium: &str,
+        link_id: &str,
+        override_price: Option<&str>,
+        term_code: u64,
+        deeplink_click_id: &str,
+    ) -> Result<Value> {
+        let code = plan["techInfo"]["subscriptionCode"]
             .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| plan["subscriptionCode"].as_str().filter(|s| !s.is_empty()))
             .ok_or(Error::InvalidResponse)?;
+        let disp_name = plan["displayInfo"]["displayName"].as_str().or_else(|| {
+            plan["displayInfo"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|d| d["displayName"].as_str())
+        });
+        let name = plan["ncellName"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| plan["productName"].as_str().filter(|s| !s.is_empty()))
+            .or_else(|| disp_name.filter(|s| !s.is_empty()))
+            .ok_or(Error::InvalidResponse)?;
+        let owned_price;
+        let price = if let Some(p) = override_price.filter(|s| !s.is_empty()) {
+            p
+        } else if let Some(p) = plan["productOfferingPrice"]["price"].as_str() {
+            p
+        } else if let Some(p) = plan["productOfferingPriceList"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|o| o["price"].as_str())
+        {
+            p
+        } else if let Some(n) = plan["productOfferingPrice"]["price"].as_f64().or_else(|| {
+            plan["productOfferingPriceList"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|o| o["price"].as_f64())
+        }) {
+            owned_price = format!("{n:.2}");
+            &owned_price
+        } else {
+            return Err(Error::InvalidResponse);
+        };
         if device_id.is_empty() {
             return Err(Error::InvalidSession);
         }
@@ -89,8 +149,8 @@ impl Client {
                 "productSubscriptionSummaryRequest": {
                     "deviceId": device_id, "msisdn": msisdn, "subscriptionCode": code,
                     "productName": name, "productPrice": price, "ncellProductName": name,
-                    "medium": "APP", "linkId": "00000000000000000", "termCode": 0,
-                    "useCoupon": false, "deeplinkClickId": "",
+                    "medium": medium, "linkId": link_id, "termCode": term_code,
+                    "useCoupon": false, "deeplinkClickId": deeplink_click_id,
                 },
                 "requestHeader": header,
             }),
@@ -109,6 +169,142 @@ impl Client {
         } else {
             Err(super::client::api_error(status, response))
         }
+    }
+
+    pub fn shake_offers(&self, msisdn: &str, token: &str) -> Result<Value> {
+        self.post_accepting(
+            "/v1.0/query/product/shake-offers",
+            &json!({
+                "languageCode": "en",
+                "msisdn": msisdn,
+                "requestHeader": request_header(msisdn, "PROFILE"),
+            }),
+            Some(token),
+            true,
+        )
+    }
+
+    /// Resolves a short Ncell deeplink (e.g. `https://ncellapp.ncell.com.np/8KC8Ec`)
+    /// into `(productCode, linkId, deeplinkClickId)`.
+    pub fn resolve_product_deeplink(
+        &self,
+        deeplink_url: &str,
+    ) -> Result<Option<(String, String, String)>> {
+        let mut current = deeplink_url.trim().to_owned();
+        if !current.starts_with("https://") && !current.starts_with("http://") {
+            return Ok(None);
+        }
+        let no_redirect = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .map_err(|_| Error::Network)?;
+        for _ in 0..3 {
+            if let Some(parsed) = parse_product_deeplink_path(&current) {
+                return Ok(Some(parsed));
+            }
+            let resp = no_redirect
+                .head(&current)
+                .send()
+                .map_err(|_| Error::Network)?;
+            if resp.status().is_redirection()
+                && let Some(loc) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+            {
+                current = loc.trim().to_owned();
+                continue;
+            }
+            break;
+        }
+        Ok(parse_product_deeplink_path(&current))
+    }
+
+    pub fn subscribe_shake_offer(
+        &self,
+        msisdn: &str,
+        token: &str,
+        device_id: &str,
+        offer: &Value,
+    ) -> Result<Value> {
+        let resolved_pkg: Value;
+        let mut medium = "SHAKE";
+        let mut link_id = "00000000000000000".to_owned();
+        let mut click_id = String::new();
+        let pkg_ref = offer.get("queryDataPackage").filter(|v| v.is_object());
+        let has_code = pkg_ref
+            .and_then(|p| p["techInfo"]["subscriptionCode"].as_str())
+            .is_some_and(|s| !s.is_empty());
+        let pkg = if has_code {
+            pkg_ref.expect("checked above")
+        } else if let Some(dl) = offer["deeplink"].as_str().filter(|s| !s.trim().is_empty()) {
+            let (prod_code, lid, cid) = self
+                .resolve_product_deeplink(dl)?
+                .ok_or(Error::InvalidResponse)?;
+            medium = "LINK";
+            if !lid.is_empty() {
+                link_id = lid;
+            }
+            click_id = cid;
+            resolved_pkg = self.product_by_code(msisdn, token, &prod_code)?;
+            &resolved_pkg
+        } else {
+            pkg_ref.unwrap_or(offer)
+        };
+        let override_price = offer["discountedPrice"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_owned())
+            .or_else(|| {
+                offer["discountedPrice"].as_f64().map(|n| {
+                    if n.fract() == 0.0 {
+                        format!("{}", n as i64)
+                    } else {
+                        format!("{n:.2}")
+                    }
+                })
+            });
+        let terms = pkg["productOfferingTerms"]
+            .as_array()
+            .or_else(|| pkg["offeringTerms"].as_array());
+        let term_code = u64::from(terms.is_some_and(|list| {
+            list.iter().any(|t| {
+                t["name"]
+                    .as_str()
+                    .or_else(|| t.as_str())
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("inapp_loyalty"))
+            })
+        }));
+        self.subscribe_with_options(
+            msisdn,
+            token,
+            device_id,
+            pkg,
+            medium,
+            &link_id,
+            override_price.as_deref(),
+            term_code,
+            &click_id,
+        )
+    }
+
+    pub fn log_shake_offer_subscription(
+        &self,
+        msisdn: &str,
+        token: &str,
+        shake_offer_id: &str,
+    ) -> Result<Value> {
+        self.post_accepting(
+            "/v1.0/query/product/log-subscription-shake-offers",
+            &json!({
+                "purchaseStatus": "PURCHASED",
+                "shakeOfferId": shake_offer_id,
+                "requestHeader": request_header(msisdn, "PROFILE"),
+            }),
+            Some(token),
+            true,
+        )
     }
 
     fn parse_category_id(value: &Value) -> Option<u64> {
@@ -390,6 +586,160 @@ impl Client {
         )?;
         response_object(response, "querySubscriberProfileResponse")
     }
+
+    /// Seamlessly switch active token between primary and server-linked secondary numbers without OTP.
+    pub fn switch_number(
+        &self,
+        from_msisdn: &str,
+        token: &str,
+        device_id: &str,
+        primary_number: &str,
+        to_number: &str,
+    ) -> Result<Value> {
+        let mut header = request_header(from_msisdn, "PROFILE");
+        header["deviceId"] = device_id.into();
+        header["appVersion"] = APP_VERSION.into();
+        let mut response = self.post_accepting(
+            "/v1.0/user/number/change",
+            &json!({
+                "numberChangeRequest": {
+                    "deviceId": device_id,
+                    "primaryNumber": primary_number,
+                    "fromNumber": from_msisdn,
+                    "toNumber": to_number,
+                },
+                "requestHeader": header,
+            }),
+            Some(token),
+            true,
+        )?;
+        Ok(response
+            .as_object_mut()
+            .and_then(|body| body.remove("numberChangeResponse"))
+            .filter(Value::is_object)
+            .unwrap_or(response))
+    }
+
+    pub fn add_supplementary_number(
+        &self,
+        primary_msisdn: &str,
+        token: &str,
+        device_id: &str,
+        supplementary_num: &str,
+    ) -> Result<Value> {
+        let supplementary_num = crate::auth::normalize_number(supplementary_num)?;
+        self.post_accepting(
+            "/v1.0/subscriber/supplementary/number/add",
+            &json!({
+                "supplementaryNumberRequest": {
+                    "msisdn": primary_msisdn,
+                    "supplementaryNum": supplementary_num,
+                    "deviceId": device_id,
+                    "action": "ADD_NEW_SIM",
+                },
+                "requestHeader": request_header(primary_msisdn, "PROFILE"),
+            }),
+            Some(token),
+            true,
+        )
+    }
+
+    pub fn delete_supplementary_number(
+        &self,
+        msisdn: &str,
+        token: &str,
+        supplementary_num: &str,
+    ) -> Result<Value> {
+        let supplementary_num = crate::auth::normalize_number(supplementary_num)?;
+        self.post_accepting(
+            "/v1.0/subscribermgt/supplementary/number/delete",
+            &json!({
+                "deleteSupplementaryNumberRequest": {
+                    "supplementaryNum": supplementary_num,
+                },
+                "requestHeader": request_header(msisdn, "PROFILE"),
+            }),
+            Some(token),
+            true,
+        )
+    }
+
+    pub fn edit_account_name(
+        &self,
+        msisdn: &str,
+        token: &str,
+        account_name: &str,
+    ) -> Result<Value> {
+        let name = account_name.trim();
+        if name.is_empty() {
+            return Err(Error::InvalidInput("Account name cannot be empty"));
+        }
+        self.post_accepting(
+            "/v1.0/subscriber/account-name/update",
+            &json!({
+                "editAccountNameRequest": {
+                    "msisdn": msisdn,
+                    "accountName": name,
+                },
+                "requestHeader": request_header(msisdn, "PROFILE"),
+            }),
+            Some(token),
+            true,
+        )
+    }
+
+    pub fn logout_remote(&self, token: &str) -> Result<Value> {
+        let (_, value) = self.get_raw("/v1.0/external/user/logout", Some(token))?;
+        Ok(value)
+    }
+
+    pub fn favorites(&self, msisdn: &str, token: &str) -> Result<Value> {
+        self.post_accepting(
+            "/v1.0/favorite/fetch",
+            &json!({
+                "msisdn": msisdn,
+                "requestHeader": request_header(msisdn, "SHOP"),
+            }),
+            Some(token),
+            true,
+        )
+    }
+
+    pub fn toggle_favorite(&self, msisdn: &str, token: &str, plan: &Value) -> Result<Value> {
+        let sub_code = plan["techInfo"]["subscriptionCode"]
+            .as_str()
+            .unwrap_or_default();
+        let id = plan["id"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| plan["id"].as_u64().map(|n| n.to_string()))
+            .unwrap_or_default();
+        let name = plan["ncellName"]
+            .as_str()
+            .or_else(|| plan["displayInfo"]["displayName"].as_str())
+            .unwrap_or_default();
+        let prod_code = plan["ncellProductCode"]
+            .as_str()
+            .or_else(|| plan["techInfo"]["productCode"].as_str())
+            .unwrap_or_default();
+        let category = plan["categoryName"].as_str().unwrap_or("DATA");
+        self.post_accepting(
+            "/v1.0/favorite/create",
+            &json!({
+                "favoriteProductDTO": {
+                    "msisdn": msisdn,
+                    "subscriptionCode": sub_code,
+                    "id": id,
+                    "ncellName": name,
+                    "ncellProductCode": prod_code,
+                    "categoryName": category,
+                },
+                "requestHeader": request_header(msisdn, "SHOP"),
+            }),
+            Some(token),
+            true,
+        )
+    }
 }
 
 fn response_object(mut response: Value, key: &str) -> Result<Value> {
@@ -405,6 +755,29 @@ fn required_text(value: &Value) -> Result<&str> {
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or(Error::InvalidResponse)
+}
+
+fn parse_product_deeplink_path(url: &str) -> Option<(String, String, String)> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    let idx = segments
+        .iter()
+        .position(|s| s.eq_ignore_ascii_case("product"))?;
+    let code = segments.get(idx + 1)?.trim();
+    if code.is_empty() {
+        return None;
+    }
+    let link_id = if idx > 0 {
+        segments[idx - 1].trim().to_owned()
+    } else {
+        String::new()
+    };
+    let click_id = parsed
+        .query_pairs()
+        .find(|(k, _)| k.eq_ignore_ascii_case("deeplinkClickId"))
+        .map(|(_, v)| v.trim().to_owned())
+        .unwrap_or_default();
+    Some((code.to_owned(), link_id, click_id))
 }
 
 #[cfg(test)]

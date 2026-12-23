@@ -68,6 +68,61 @@ pub(super) enum SimCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Check or toggle DVAS global DND (promo SMS & calls)
+    Dnd {
+        /// status (default), enable, or disable
+        #[arg(value_enum)]
+        state: Option<PaygState>,
+        /// Skip confirmation prompt
+        #[arg(long)]
+        yes: bool,
+        /// Preview without making changes
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// View SIM PIN/PUK codes and change instructions
+    PinPuk {
+        /// Also fetch official change-PIN/PUK instructions
+        #[arg(long)]
+        instructions: bool,
+    },
+    /// Check HD Voice / VoLTE eligibility
+    Volte,
+    /// List submitted trouble tickets
+    Tickets,
+    /// Check or claim Zero Balance resource
+    ZeroBalance {
+        /// status (default) or claim
+        #[arg(value_enum)]
+        action: Option<ZeroBalanceAction>,
+        /// Skip confirmation prompt
+        #[arg(long)]
+        yes: bool,
+        /// Preview without claiming
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(ValueEnum, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ZeroBalanceAction {
+    Status,
+    Claim,
+}
+
+/// International roaming countries and tariff rates.
+#[derive(Subcommand, Clone)]
+pub(super) enum RoamingCommand {
+    /// List supported roaming countries
+    Countries {
+        /// Optional country name filter
+        query: Option<String>,
+    },
+    /// Show voice, SMS, and data roaming rates for a country
+    Rates {
+        /// Country ID or country name
+        country: String,
+    },
 }
 
 #[derive(ValueEnum, Clone, Copy, PartialEq, Eq)]
@@ -344,6 +399,24 @@ pub(super) enum RechargeCommand {
         #[arg(long)]
         yes: bool,
         /// Preview without initiating
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+/// Shake & Win surprise offers.
+#[derive(Subcommand, Clone)]
+pub(super) enum ShakeCommand {
+    /// List available Shake & Win offers
+    List,
+    /// Claim a Shake & Win offer by ID
+    Claim {
+        /// Offer ID from `ncell shake`
+        id: String,
+        /// Skip confirmation prompt
+        #[arg(long)]
+        yes: bool,
+        /// Preview without claiming
         #[arg(long)]
         dry_run: bool,
     },
@@ -863,7 +936,13 @@ pub(super) fn validate_command(command: &Command) -> std::result::Result<(), Str
     let result: Result<()> = (|| {
         match command {
             Command::Sim { action } => match action {
-                SimCommand::Services | SimCommand::Payg { .. } => {}
+                SimCommand::Services
+                | SimCommand::Payg { .. }
+                | SimCommand::Dnd { .. }
+                | SimCommand::PinPuk { .. }
+                | SimCommand::Volte
+                | SimCommand::Tickets
+                | SimCommand::ZeroBalance { .. } => {}
                 SimCommand::Unsubscribe { service, .. } => {
                     require_non_empty(service, "Service code or name cannot be empty")?;
                 }
@@ -977,6 +1056,11 @@ pub(super) fn validate_command(command: &Command) -> std::result::Result<(), Str
                     }
                 }
             },
+            Command::Shake {
+                action: Some(ShakeCommand::Claim { id, .. }),
+            } => {
+                require_non_empty(id, "Shake offer ID cannot be empty")?;
+            }
             Command::Rewardz {
                 action:
                     Some(
@@ -1009,6 +1093,21 @@ fn deactivation_allowed(value: &Value) -> bool {
         || value
             .as_str()
             .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+}
+
+fn parse_dnd_enabled(response: &Value) -> bool {
+    let field = &response["dndMode"];
+    if !field.is_null() {
+        return field == true
+            || field == 1
+            || field.as_str().is_some_and(|s| {
+                s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
+            });
+    }
+    response["dndStatus"] == true
+        || response["dndStatus"].as_str().is_some_and(|s| {
+            s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
+        })
 }
 
 fn is_payg_block_item(item: &Value) -> bool {
@@ -1247,6 +1346,227 @@ pub(super) fn handle_sim(runtime: &mut Runtime, action: SimCommand, json_out: bo
                 format!("Pay-As-You-Go mobile data {}d.", verb),
             );
         }
+        SimCommand::Dnd {
+            state,
+            yes,
+            dry_run,
+        } => {
+            let target = state.unwrap_or(PaygState::Status);
+            if target == PaygState::Status {
+                let response = authenticated(runtime.client()?, |client, account, _| {
+                    client.dnd_status(&account.msisdn, &account.access_token)
+                })?;
+                let enabled = parse_dnd_enabled(&response);
+                output(
+                    json_out,
+                    json!({
+                        "dnd_enabled": enabled,
+                        "raw": response,
+                    }),
+                    if enabled {
+                        "DVAS Global DND (promo SMS & calls): Enabled (ON)"
+                    } else {
+                        "DVAS Global DND (promo SMS & calls): Disabled (OFF)"
+                    },
+                );
+                return Ok(());
+            }
+            let enable = target == PaygState::Enable;
+            let verb = if enable { "enable" } else { "disable" };
+            if dry_run {
+                output(
+                    json_out,
+                    json!({
+                        "dry_run": true,
+                        "action": format!("dnd_{verb}"),
+                    }),
+                    format!("Would {verb} DVAS Global DND."),
+                );
+                return Ok(());
+            }
+            confirm_action(
+                &format!(
+                    "{} DVAS Global DND (promo SMS & calls)? [y/N] ",
+                    if enable { "Enable" } else { "Disable" }
+                ),
+                yes,
+                "Refusing to change DND setting without --yes in non-interactive mode",
+                "DND update cancelled",
+            )?;
+            let response = authenticated(runtime.client()?, |client, account, _| {
+                client.set_dnd_enabled(&account.msisdn, &account.access_token, enable)
+            })?;
+            output(json_out, response, format!("DVAS Global DND {}d.", verb));
+        }
+        SimCommand::PinPuk { instructions } => {
+            let (profile, instr) = authenticated(runtime.client()?, |client, account, _| {
+                if instructions {
+                    std::thread::scope(|scope| {
+                        let p_handle =
+                            scope.spawn(|| client.profile(&account.msisdn, &account.access_token));
+                        let i_handle = scope.spawn(|| {
+                            client.pin_puk_instructions(&account.msisdn, &account.access_token)
+                        });
+                        let prof = p_handle.join().map_err(|_| Error::Network)??;
+                        let ins = i_handle.join().map_err(|_| Error::Network)??;
+                        Ok((prof, Some(ins)))
+                    })
+                } else {
+                    Ok((
+                        client.profile(&account.msisdn, &account.access_token)?,
+                        None,
+                    ))
+                }
+            })?;
+            let details = &profile["pinPukDetails"];
+            let pin1 = first_non_empty(details, &["pin1"]);
+            let pin2 = first_non_empty(details, &["pin2"]);
+            let puk1 = first_non_empty(details, &["puk1"]);
+            let puk2 = first_non_empty(details, &["puk2"]);
+            let title = instr
+                .as_ref()
+                .map(|v| {
+                    first_non_empty(
+                        &v["uploadedTitleDetail"],
+                        &["contentEnglish", "contentNepali"],
+                    )
+                })
+                .unwrap_or_default();
+            let steps: Vec<String> = instr
+                .as_ref()
+                .and_then(|v| v["uploadedInstructionsList"].as_array())
+                .into_iter()
+                .flatten()
+                .map(|item| first_non_empty(item, &["contentEnglish", "contentNepali"]))
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut lines = vec![
+                format!("PIN 1: {}", if pin1.is_empty() { "N/A" } else { &pin1 }),
+                format!("PIN 2: {}", if pin2.is_empty() { "N/A" } else { &pin2 }),
+                format!("PUK 1: {}", if puk1.is_empty() { "N/A" } else { &puk1 }),
+                format!("PUK 2: {}", if puk2.is_empty() { "N/A" } else { &puk2 }),
+            ];
+            if instructions {
+                lines.push(String::new());
+                if !title.is_empty() {
+                    lines.push(title.clone());
+                }
+                if steps.is_empty() {
+                    lines.push("No instructions available.".into());
+                } else {
+                    for (idx, step) in steps.iter().enumerate() {
+                        lines.push(format!("{}. {step}", idx + 1));
+                    }
+                }
+            }
+            output(
+                json_out,
+                json!({
+                    "pin1": pin1,
+                    "pin2": pin2,
+                    "puk1": puk1,
+                    "puk2": puk2,
+                    "title": title,
+                    "instructions": steps,
+                }),
+                lines.join("\n"),
+            );
+        }
+        SimCommand::Volte => {
+            let resp = authenticated(runtime.client()?, |client, account, _| {
+                client.volte_eligibility(&account.msisdn, &account.access_token)
+            })?;
+            let eligible = resp["voLteEligible"] == true
+                || resp["voLteEligible"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("true") || s == "1");
+            let msg = first_non_empty(&resp, &["message", "status", "description"]);
+            output(
+                json_out,
+                json!({"volte_eligible": eligible, "raw": resp}),
+                if msg.is_empty() {
+                    format!(
+                        "VoLTE / HD Voice: {}",
+                        if eligible { "Eligible" } else { "Not eligible" }
+                    )
+                } else {
+                    format!(
+                        "VoLTE / HD Voice: {} ({msg})",
+                        if eligible { "Eligible" } else { "Not eligible" }
+                    )
+                },
+            );
+        }
+        SimCommand::Tickets => {
+            let resp = authenticated(runtime.client()?, |client, account, _| {
+                client.trouble_tickets(&account.msisdn, &account.access_token)
+            })?;
+            let list = resp["troubleTicketList"]
+                .as_array()
+                .or_else(|| resp["queryListTroubleTicketResponse"]["troubleTicketList"].as_array())
+                .or_else(|| resp["ticketList"].as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if json_out {
+                output(true, resp, "");
+                return Ok(());
+            }
+            if list.is_empty() {
+                println!("No trouble tickets found.");
+            } else {
+                for item in list {
+                    let id = first_non_empty(item, &["ticketId", "id", "srNo"]);
+                    let title = first_non_empty(item, &["serviceTitle", "title", "category"]);
+                    let status = first_non_empty(item, &["status", "ticketStatus"]);
+                    let created =
+                        first_non_empty_date(item, &["createdDate", "createDate", "date"]);
+                    println!("{id}  [{status}]  {title}  {created}");
+                }
+            }
+        }
+        SimCommand::ZeroBalance {
+            action,
+            yes,
+            dry_run,
+        } => {
+            let target = action.unwrap_or(ZeroBalanceAction::Status);
+            if target == ZeroBalanceAction::Status {
+                let resp = authenticated(runtime.client()?, |client, account, _| {
+                    client.zero_balance_eligibility(&account.msisdn, &account.access_token)
+                })?;
+                let eligible = resp["eligible"] == true
+                    || resp["isEligible"] == true
+                    || resp["zeroBalanceEligible"] == true;
+                output(
+                    json_out,
+                    json!({"eligible": eligible, "raw": resp}),
+                    if eligible {
+                        "Zero Balance Claim: Eligible"
+                    } else {
+                        "Zero Balance Claim: Not eligible"
+                    },
+                );
+                return Ok(());
+            }
+            if dry_run {
+                output(
+                    json_out,
+                    json!({"dry_run": true, "action": "zero_balance_claim"}),
+                    "Would claim Zero Balance resource.",
+                );
+                return Ok(());
+            }
+            confirm_action(
+                "Claim Zero Balance resource? [y/N] ",
+                yes,
+                "Refusing to claim Zero Balance resource without --yes in non-interactive mode",
+                "Zero Balance claim cancelled",
+            )?;
+            let resp = authenticated(runtime.client()?, |client, account, _| {
+                client.claim_zero_balance(&account.msisdn, &account.access_token)
+            })?;
+            output(json_out, resp, "Zero Balance resource claimed.");
+        }
         SimCommand::Block {
             reason,
             alt_number,
@@ -1298,11 +1618,16 @@ pub(super) fn handle_sim(runtime: &mut Runtime, action: SimCommand, json_out: bo
             )?;
             let response = authenticated(runtime.client()?, |client, account, _| {
                 let profile = client.profile(&account.msisdn, &account.access_token)?;
-                let sr_types = client.query_sr_types(&account.msisdn, &account.access_token)?;
+                let sr_types = client.query_sr_types(
+                    &account.msisdn,
+                    &account.access_token,
+                    &account.device_id,
+                )?;
                 let sr_id = find_sim_block_sr_id(&sr_types)?;
                 client.submit_sim_block(
                     &account.msisdn,
                     &account.access_token,
+                    &account.device_id,
                     &profile,
                     &sr_id,
                     &params,
@@ -3387,6 +3712,382 @@ pub(super) fn handle_centers(
         })
         .collect();
     print_table(&["Center", "Address", "Phone", "Hours", "Coords"], &rows);
+    Ok(())
+}
+
+pub(super) fn print_linked_accounts(active_msisdn: &str, profile: &Value, json_out: bool) {
+    let primary_mode = first_non_empty(&profile["paymentDetail"], &["paidMode"])
+        .if_empty_then(|| "Prepaid".into());
+    let mut list = vec![json!({
+        "msisdn": active_msisdn,
+        "role": "Primary",
+        "paidMode": primary_mode,
+        "active": true,
+    })];
+    if let Some(supps) = profile["supplementaryNumberList"].as_array() {
+        for item in supps {
+            let num = if let Some(s) = item.as_str() {
+                s.trim().to_owned()
+            } else {
+                first_non_empty(
+                    item,
+                    &[
+                        "msisdn",
+                        "supplementaryNum",
+                        "supplementaryPhoneNumber",
+                        "id",
+                    ],
+                )
+            };
+            if num.is_empty() || num == active_msisdn {
+                continue;
+            }
+            let mode = if item.is_object() {
+                first_non_empty(item, &["paidMode"]).if_empty_then(|| "Prepaid".into())
+            } else {
+                "Prepaid".into()
+            };
+            list.push(json!({
+                "msisdn": num,
+                "role": "Secondary",
+                "paidMode": mode,
+                "active": false,
+            }));
+        }
+    }
+    if json_out {
+        output(true, json!(list), "");
+        return;
+    }
+    let rows: Vec<Vec<String>> = list
+        .iter()
+        .map(|a| {
+            vec![
+                first_non_empty(a, &["msisdn"]),
+                first_non_empty(a, &["role"]),
+                first_non_empty(a, &["paidMode"]),
+                if a["active"] == true {
+                    "Active".into()
+                } else {
+                    String::new()
+                },
+            ]
+        })
+        .collect();
+    print_table(&["Number", "Role", "Mode", "Status"], &rows);
+}
+
+pub(super) fn print_favorite_plans(resp: &Value, json_out: bool) {
+    let list = resp["favoriteProductList"]
+        .as_array()
+        .or_else(|| resp["availablePackages"].as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if json_out {
+        output(true, resp.clone(), "");
+        return;
+    }
+    if list.is_empty() {
+        println!("No favorite plans saved.");
+        return;
+    }
+    let rows: Vec<Vec<String>> = list
+        .iter()
+        .map(|p| {
+            vec![
+                first_non_empty(p, &["id", "productId"]).if_empty_then(|| "-".into()),
+                first_non_empty(&p["displayInfo"], &["displayName"])
+                    .if_empty_then(|| first_non_empty(p, &["ncellName", "name"])),
+                first_non_empty(&p["productOfferingPrice"], &["price"])
+                    .if_empty_then(|| first_non_empty(p, &["price"])),
+                first_non_empty(p, &["categoryName"]).if_empty_then(|| "-".into()),
+            ]
+        })
+        .collect();
+    print_table(&["ID", "Plan", "Price", "Category"], &rows);
+}
+
+pub(super) fn handle_roaming(
+    runtime: &mut Runtime,
+    action: RoamingCommand,
+    json_out: bool,
+) -> Result<()> {
+    match action {
+        RoamingCommand::Countries { query } => {
+            let resp = authenticated(runtime.client()?, |client, account, _| {
+                let prof = client.profile(&account.msisdn, &account.access_token)?;
+                let rate_plan =
+                    first_non_empty(&prof["subscriberDetail"], &["ratePlanId", "ratePlanName"]);
+                let paid_mode = first_non_empty(&prof["paymentDetail"], &["paidMode"]);
+                client.roaming_countries(
+                    &account.msisdn,
+                    &account.access_token,
+                    &rate_plan,
+                    &paid_mode,
+                )
+            })?;
+            let q = query.unwrap_or_default().trim().to_ascii_lowercase();
+            let list: Vec<&Value> = resp["countryList"]
+                .as_array()
+                .or_else(|| resp["countries"].as_array())
+                .into_iter()
+                .flatten()
+                .filter(|c| {
+                    q.is_empty()
+                        || first_non_empty(c, &["countryName", "name", "countryCode"])
+                            .to_ascii_lowercase()
+                            .contains(&q)
+                })
+                .collect();
+            if json_out {
+                output(true, json!({"countries": list}), "");
+                return Ok(());
+            }
+            if list.is_empty() {
+                println!("No roaming countries matched.");
+                return Ok(());
+            }
+            let rows: Vec<Vec<String>> = list
+                .iter()
+                .map(|c| {
+                    vec![
+                        first_non_empty(c, &["countryId", "id"]).if_empty_then(|| "-".into()),
+                        first_non_empty(c, &["countryName", "name"]).if_empty_then(|| "-".into()),
+                        first_non_empty(c, &["countryCode", "isoCode"])
+                            .if_empty_then(|| "-".into()),
+                    ]
+                })
+                .collect();
+            print_table(&["ID", "Country", "Code"], &rows);
+        }
+        RoamingCommand::Rates { country } => {
+            let needle = require_non_empty(&country, "Country ID or name cannot be empty")?;
+            let resp = authenticated(runtime.client()?, |client, account, _| {
+                let prof = client.profile(&account.msisdn, &account.access_token)?;
+                let rate_plan =
+                    first_non_empty(&prof["subscriberDetail"], &["ratePlanId", "ratePlanName"]);
+                let paid_mode = first_non_empty(&prof["paymentDetail"], &["paidMode"]);
+                let is_prepaid = !paid_mode.to_ascii_lowercase().contains("post");
+                let country_id = if needle.chars().all(|c| c.is_ascii_digit()) {
+                    needle.to_owned()
+                } else {
+                    let countries = client.roaming_countries(
+                        &account.msisdn,
+                        &account.access_token,
+                        &rate_plan,
+                        &paid_mode,
+                    )?;
+                    let lower = needle.to_ascii_lowercase();
+                    countries["countryList"]
+                        .as_array()
+                        .or_else(|| countries["countries"].as_array())
+                        .into_iter()
+                        .flatten()
+                        .find(|c| {
+                            first_non_empty(c, &["countryName", "name"])
+                                .to_ascii_lowercase()
+                                .contains(&lower)
+                        })
+                        .map(|c| first_non_empty(c, &["countryId", "id"]))
+                        .filter(|s| !s.is_empty())
+                        .ok_or(Error::InvalidInput("Roaming country not found"))?
+                };
+                client.roaming_rates(
+                    &account.msisdn,
+                    &account.access_token,
+                    &country_id,
+                    is_prepaid,
+                )
+            })?;
+            if json_out {
+                output(true, resp, "");
+                return Ok(());
+            }
+            let pretty = serde_json::to_string_pretty(&resp).unwrap_or_else(|_| resp.to_string());
+            println!("{pretty}");
+        }
+    }
+    Ok(())
+}
+
+fn shake_offer_list(resp: &Value) -> Vec<Value> {
+    resp["availableShakeOffers"]
+        .as_array()
+        .or_else(|| resp["shakeOffersList"].as_array())
+        .or_else(|| resp["shakeOffers"].as_array())
+        .or_else(|| resp["payload"]["availableShakeOffers"].as_array())
+        .or_else(|| resp["payload"]["shakeOffersList"].as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn shake_offer_id(item: &Value) -> String {
+    let pkg = item.get("queryDataPackage").unwrap_or(item);
+    first_non_empty(item, &["shakeOfferId", "id"])
+        .if_empty_then(|| first_non_empty(&pkg["techInfo"], &["subscriptionCode"]))
+}
+
+fn shake_offer_title(item: &Value) -> String {
+    let pkg = item.get("queryDataPackage").unwrap_or(item);
+    let disp_name = pkg["displayInfo"]["displayName"]
+        .as_str()
+        .or_else(|| {
+            pkg["displayInfo"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|d| d["displayName"].as_str())
+        })
+        .unwrap_or("");
+    first_non_empty(item, &["offerTitle", "title"]).if_empty_then(|| {
+        if !disp_name.is_empty() {
+            disp_name.to_owned()
+        } else {
+            first_non_empty(pkg, &["ncellName", "productName"])
+                .if_empty_then(|| "Surprise Offer".into())
+        }
+    })
+}
+
+fn shake_offer_prices(item: &Value) -> (String, String) {
+    let pkg = item.get("queryDataPackage").unwrap_or(item);
+    let orig = pkg["productOfferingPriceList"]
+        .as_array()
+        .and_then(|a| a.first())
+        .map(|o| scalar_text(&o["price"]))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let p = scalar_text(&pkg["productOfferingPrice"]["price"]);
+            (!p.is_empty()).then_some(p)
+        })
+        .unwrap_or_default();
+    let disc = scalar_text(&item["discountedPrice"]);
+    let active = if !disc.is_empty() { disc } else { orig.clone() };
+    let price_str = match active.parse::<f64>() {
+        Ok(v) if v <= 0.0 => "FREE".into(),
+        Ok(v) if v.fract() == 0.0 => format!("Rs. {}", v as i64),
+        Ok(v) => format!("Rs. {v:.2}"),
+        Err(_) if active.is_empty() => "-".into(),
+        Err(_) => format!("Rs. {active}"),
+    };
+    let orig_str = match (orig.parse::<f64>(), active.parse::<f64>()) {
+        (Ok(o), Ok(a)) if o > a => {
+            if o.fract() == 0.0 {
+                format!("Rs. {}", o as i64)
+            } else {
+                format!("Rs. {o:.2}")
+            }
+        }
+        _ => "-".into(),
+    };
+    (price_str, orig_str)
+}
+
+fn shake_offer_validity(item: &Value) -> String {
+    let pkg = item.get("queryDataPackage").unwrap_or(item);
+    let v = first_non_empty(&pkg["techInfo"], &["validity", "validityDays"]);
+    let u = first_non_empty(&pkg["techInfo"], &["validityUom"]);
+    if v.is_empty() {
+        "-".into()
+    } else if u.is_empty() {
+        v
+    } else {
+        format!("{v} {u}")
+    }
+}
+
+pub(super) fn handle_shake(
+    runtime: &mut Runtime,
+    action: Option<ShakeCommand>,
+    json_out: bool,
+) -> Result<()> {
+    match action.unwrap_or(ShakeCommand::List) {
+        ShakeCommand::List => {
+            let resp = authenticated(runtime.client()?, |client, account, _| {
+                client.shake_offers(&account.msisdn, &account.access_token)
+            })?;
+            if json_out {
+                script::emit_json(resp);
+                return Ok(());
+            }
+            let offers = shake_offer_list(&resp);
+            if offers.is_empty() {
+                println!("No Shake & Win offers available right now.");
+                return Ok(());
+            }
+            let rows: Vec<Vec<String>> = offers
+                .iter()
+                .map(|item| {
+                    let (price, orig) = shake_offer_prices(item);
+                    vec![
+                        shake_offer_id(item).if_empty_then(|| "-".into()),
+                        shake_offer_title(item),
+                        price,
+                        orig,
+                        shake_offer_validity(item),
+                    ]
+                })
+                .collect();
+            print_table(&["ID", "Offer", "Price", "Original", "Validity"], &rows);
+        }
+        ShakeCommand::Claim { id, yes, dry_run } => {
+            let needle = require_non_empty(&id, "Shake offer ID cannot be empty")?.to_owned();
+            let client = runtime.client()?;
+            let offer = authenticated(client.clone(), |client, account, _| {
+                let resp = client.shake_offers(&account.msisdn, &account.access_token)?;
+                shake_offer_list(&resp)
+                    .into_iter()
+                    .find(|item| {
+                        let oid = shake_offer_id(item);
+                        let sub = first_non_empty(
+                            &item.get("queryDataPackage").unwrap_or(item)["techInfo"],
+                            &["subscriptionCode"],
+                        );
+                        oid.eq_ignore_ascii_case(&needle) || sub.eq_ignore_ascii_case(&needle)
+                    })
+                    .ok_or(Error::InvalidInput("Shake offer ID not found"))
+            })?;
+            let oid = shake_offer_id(&offer);
+            let title = shake_offer_title(&offer);
+            let (price, _) = shake_offer_prices(&offer);
+            if dry_run {
+                output(
+                    json_out,
+                    json!({
+                        "dry_run": true,
+                        "action": "shake_claim",
+                        "shake_offer_id": oid,
+                        "title": title,
+                        "price": price,
+                    }),
+                    format!("Would claim Shake & Win offer '{title}' (ID {oid}) for {price}."),
+                );
+                return Ok(());
+            }
+            confirm_action(
+                &format!("Claim Shake & Win offer '{title}' for {price}? [y/N] "),
+                yes,
+                "Refusing to claim Shake & Win offer without --yes in non-interactive mode",
+                "Claim cancelled",
+            )?;
+            let response = authenticated(client, |client, account, device_id| {
+                let sub = client.subscribe_shake_offer(
+                    &account.msisdn,
+                    &account.access_token,
+                    device_id,
+                    &offer,
+                )?;
+                if !oid.is_empty() {
+                    let _ = client.log_shake_offer_subscription(
+                        &account.msisdn,
+                        &account.access_token,
+                        &oid,
+                    );
+                }
+                Ok(sub)
+            })?;
+            output(json_out, response, format!("Claimed '{title}'."));
+        }
+    }
     Ok(())
 }
 

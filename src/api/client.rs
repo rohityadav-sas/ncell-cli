@@ -64,6 +64,15 @@ impl Client {
         decode_json_response(response)
     }
 
+    pub(crate) fn get_raw(&self, path: &str, token: Option<&str>) -> Result<(u16, Value)> {
+        let mut request = self.http.get(format!("{}{path}", self.base_url));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().map_err(Error::from_http)?;
+        decode_json_response(response)
+    }
+
     pub(crate) fn post(&self, path: &str, body: &Value, token: Option<&str>) -> Result<Value> {
         let (status, value) = self.post_raw(path, body, token)?;
         let header = &value["responseHeader"];
