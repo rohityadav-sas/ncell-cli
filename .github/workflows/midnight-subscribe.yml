@@ -4,20 +4,25 @@ on:
   workflow_dispatch:
     inputs:
       target_time:
-        description: Kathmandu HH:MM or HH:MM:SS override (default 00:00)
+        description: Kathmandu HH:MM or HH:MM:SS override (blank = auto +1s from last success, default 00:00:01)
         required: false
         type: string
         default: ''
       immediate:
-        description: Run calibration/subscribe 5s from now instead of waiting for 00:00:01 NPT
+        description: Run calibration/subscribe 5s from now instead of waiting for target NPT
         required: false
         type: boolean
         default: false
       dry_run:
-        description: Refresh token, save encrypted state, and calibrate RTT without subscribing
+        description: Refresh token, save encrypted state, and calibrate RTT without subscribing or running games
         required: false
         type: boolean
         default: false
+      run_game:
+        description: Run automation/game.ncell automatically after 100MB subscribe succeeds
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -29,15 +34,18 @@ concurrency:
 jobs:
   subscribe:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 150
     env:
       NCELL_SESSION: ${{ secrets.NCELL_SESSION }}
       NCELL_GIST_ID: ${{ secrets.NCELL_GIST_ID }}
       NCELL_GIST_TOKEN: ${{ secrets.NCELL_GIST_TOKEN }}
       NCELL_SESSION_KEY: ${{ secrets.NCELL_SESSION_KEY }}
+      NCELL_TARGET_TIME_INPUT: ${{ inputs.target_time }}
       NCELL_TARGET_TIME: ${{ inputs.target_time || vars.NCELL_TARGET_TIME || '00:00' }}
+      NCELL_EXPORT_SESSION_DIR: ${{ runner.temp }}/ncell-config
       IMMEDIATE: ${{ inputs.immediate }}
       DRY_RUN: ${{ inputs.dry_run }}
+      RUN_GAME: ${{ inputs.run_game }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -51,7 +59,39 @@ jobs:
           restore-keys: |
             ncell-state-
       - name: Run RTT-compensated subscriber
+        id: subscribe
         run: python3 automation/midnight_subscribe.py
+      - name: Install ncell CLI (prebuilt release)
+        if: env.DRY_RUN != 'true' && env.RUN_GAME != 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          install_dir="${RUNNER_TEMP}/ncell-bin"
+          mkdir -p "$install_dir"
+          api="https://api.github.com/repos/rohityadav-sas/ncell-cli/releases/latest"
+          release="$(curl -fsSL -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${GH_TOKEN}" "$api")"
+          url="$(printf '%s' "$release" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(a["browser_download_url"] for a in d.get("assets",[]) if a["name"].endswith("linux-x86_64.zip")))')"
+          echo "Downloading ${url##*/}..."
+          curl -fsSL "$url" -o "${RUNNER_TEMP}/ncell.zip"
+          unzip -q -o "${RUNNER_TEMP}/ncell.zip" -d "${RUNNER_TEMP}/ncell-out"
+          chmod +x "${RUNNER_TEMP}/ncell-out/ncell"
+          mv -f "${RUNNER_TEMP}/ncell-out/ncell" "${install_dir}/ncell"
+          rm -rf "${RUNNER_TEMP}/ncell.zip" "${RUNNER_TEMP}/ncell-out"
+          echo "$install_dir" >> "$GITHUB_PATH"
+          "${install_dir}/ncell" --version
+      - name: Run daily game script (automation/game.ncell)
+        if: env.DRY_RUN != 'true' && env.RUN_GAME != 'false'
+        env:
+          XDG_CONFIG_HOME: ${{ runner.temp }}/ncell-config
+        run: |
+          set -euo pipefail
+          echo "[$(TZ=Asia/Kathmandu date '+%Y-%m-%d %H:%M:%S +05:45')] Starting automation/game.ncell..."
+          ncell script run automation/game.ncell
+          echo "[$(TZ=Asia/Kathmandu date '+%Y-%m-%d %H:%M:%S +05:45')] Completed automation/game.ncell."
+      - name: Sync updated session back to encrypted state
+        if: always() && env.DRY_RUN != 'true' && steps.subscribe.outcome == 'success'
+        run: python3 automation/midnight_subscribe.py --sync-session
       - name: Save updated encrypted session state
         if: always() && env.NCELL_GIST_ID == ''
         uses: actions/cache/save@v4

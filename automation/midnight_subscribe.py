@@ -3,22 +3,36 @@
 
 Near zero-config storage:
 - Default (plug-and-play): Needs only ONE GitHub Actions secret (`NCELL_SESSION`,
-  the JSON from `session.json`). Rotated tokens are persisted in GitHub Actions
-  Cache at `.ncell-state/session.enc`, AES-256-CBC encrypted using a key derived
-  from `sha256(NCELL_SESSION)`. Re-uploading `NCELL_SESSION` automatically
-  rotates the key and invalidates stale cached state.
+  the JSON from `session.json`). Rotated tokens and rolling target metadata are
+  persisted in GitHub Actions Cache at `.ncell-state/session.enc`, AES-256-CBC
+  encrypted using a key derived from `sha256(NCELL_SESSION)`. Re-uploading
+  `NCELL_SESSION` automatically rotates the key and invalidates stale cache.
 - Optional Gist backend: If `NCELL_GIST_ID`, `NCELL_GIST_TOKEN`, and
   `NCELL_SESSION_KEY` are set, loads/saves `ncell-session.enc` in a private Gist.
+
+Automation behaviour:
+- Defaults to `00:00:01.025 +05:45` (Kathmandu time) when no prior success
+  timestamp is saved (or when >24h have already elapsed since the last success).
+- On subscribe success, saves `responseHeader.timestamp` (`serverTimestamp`)
+  and targets `last_success + 24h + 1s` on the next run.
+- On already-subscribed / duplicate subscription responses (`PSU2003`, `BIL2006`,
+  etc.), waits `121s` between retries up to `10` retries (11 total attempts),
+  proactively refreshing the access token before it expires mid-loop.
+- Exports a clean CLI-compatible `session.json` on success for post-subscribe
+  `ncell script run automation/game.ncell`, and `--sync-session` merges any
+  rotated tokens back into the encrypted state while preserving metadata.
 """
 
 from __future__ import annotations
 
+import argparse
 from datetime import datetime, timedelta, timezone
 import hashlib
 import http.client
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import statistics
 import subprocess
@@ -43,22 +57,33 @@ PLAN_1225 = {
 }
 
 DEFAULT_TARGET_HHMM = "00:00"
-TARGET_SECOND_OFFSET = 1.025  # Target server-side arrival: HH:MM:01.025 +05:45
+TARGET_SECOND_OFFSET = 1.025  # Default server-side arrival: HH:MM:01.025 +05:45
+ROLLING_STEP_SECS = 1.0  # Next day target = previous serverTimestamp + 24h + 1s
 MAX_HALF_RTT_SECS = 0.220
-MIN_SAFETY_AFTER_MIDNIGHT = 0.700  # Never send earlier than HH:MM:00.700 NPT
-MAX_WAIT_SECS = 900.0
+MIN_SAFETY_AFTER_MIDNIGHT = 0.700  # Never send earlier than 00:00:00.700 NPT for 00:00:01 target
+MAX_WAIT_SECS = 2400.0  # Up to 40 min to support drifted targets after prior-day retries
 DEFAULT_MAX_LATE_SECS = 120.0
 DEFAULT_MAX_RETRIES = 10
 DEFAULT_RETRY_STEP_SECS = 5.0
+DUPLICATE_RETRY_WAIT_SECS = 121.0
+
+DUPLICATE_OR_SUBSCRIBED_DISPLAY_CODES = frozenset(
+    {"PSU2003", "BIL2006", "PSU2002", "OPS2008"}
+)
+DUPLICATE_OR_SUBSCRIBED_RESPONSE_CODES = frozenset({"07", "08"})
 
 
 def retry_wait_secs(failed_attempt: int, base_step: float = DEFAULT_RETRY_STEP_SECS) -> float:
-    """Progressive wait: 5s after 1st failure, +5s per subsequent failure."""
+    """Progressive wait for transient errors: 5s after 1st failure, +5s per subsequent failure."""
     return max(1.0, base_step) * max(1, failed_attempt)
 
 
 def fmt_npt(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, tz=NPT).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
+def fmt_dt_npt(dt: datetime) -> str:
+    return dt.astimezone(NPT).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 
 def log(msg: str, at: float | None = None) -> None:
@@ -118,6 +143,69 @@ def resolve_target_npt(
     return candidate
 
 
+def parse_server_timestamp_npt(raw: str | None) -> datetime | None:
+    """Parse Ncell `responseHeader.timestamp` (naive Kathmandu ISO or offset ISO) into NPT."""
+    if not raw or not isinstance(raw, str):
+        return None
+    clean = raw.strip()
+    if not clean:
+        return None
+    try:
+        dt = datetime.fromisoformat(clean.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=NPT)
+    return dt.astimezone(NPT)
+
+
+def extract_server_timestamp(raw_body: str) -> str | None:
+    try:
+        parsed = json.loads(raw_body)
+    except ValueError:
+        return None
+    ts = (parsed.get("responseHeader") or {}).get("timestamp")
+    if isinstance(ts, str) and ts.strip():
+        return ts.strip()
+    return None
+
+
+def compute_next_day_target(last_server_ts: str) -> datetime | None:
+    last_dt = parse_server_timestamp_npt(last_server_ts)
+    if last_dt is None:
+        return None
+    return last_dt + timedelta(days=1, seconds=ROLLING_STEP_SECS)
+
+
+def resolve_effective_target(
+    now_ts: float,
+    immediate: bool,
+    target_hhmm: str,
+    explicit_target: bool,
+    session: dict,
+) -> tuple[datetime, str]:
+    """Compute effective target time, rolling +1s from last saved serverTimestamp by default."""
+    if immediate:
+        return resolve_target_npt(now_ts, immediate=True, target_hhmm=target_hhmm), "immediate"
+
+    default_target = resolve_target_npt(now_ts, immediate=False, target_hhmm=target_hhmm)
+    if explicit_target:
+        return default_target, f"explicit_override({target_hhmm})"
+
+    auto = session.get("automation") if isinstance(session.get("automation"), dict) else {}
+    saved_ts = auto.get("last_subscribe_server_ts")
+    if isinstance(saved_ts, str) and saved_ts.strip():
+        rolling = compute_next_day_target(saved_ts)
+        if rolling is not None:
+            if rolling > default_target:
+                return rolling, f"rolling(+1s from {saved_ts})"
+            return (
+                default_target,
+                f"default_reset(last_success={saved_ts} already >24h before default)",
+            )
+    return default_target, f"default({target_hhmm})"
+
+
 def openssl_encrypt(plaintext: str, key: str) -> str:
     proc = subprocess.run(
         [
@@ -151,6 +239,7 @@ def openssl_decrypt(ciphertext: str, key: str) -> str:
             "-pbkdf2",
             "-iter",
             "100000",
+            "-salt",
             "-base64",
             "-A",
             "-pass",
@@ -218,15 +307,16 @@ def save_session_to_gist(gist_id: str, token: str, enc_key: str, session: dict) 
 
 
 def load_session_with_cache(
-    seed_json: str, state_path: Path = STATE_FILE
+    seed_json: str, state_path: Path | None = None
 ) -> tuple[dict, str]:
     """Load latest encrypted session from Actions cache, falling back to `seed_json`."""
+    path = STATE_FILE if state_path is None else state_path
     seed_session = json.loads(seed_json)
     mask_account_secrets(seed_session)
     cache_key = derive_cache_key(seed_json)
-    if state_path.is_file():
+    if path.is_file():
         try:
-            ciphertext = state_path.read_text(encoding="ascii").strip()
+            ciphertext = path.read_text(encoding="ascii").strip()
             if ciphertext:
                 cached = json.loads(openssl_decrypt(ciphertext, cache_key))
                 mask_account_secrets(cached)
@@ -237,11 +327,71 @@ def load_session_with_cache(
 
 
 def save_session_to_cache(
-    session: dict, cache_key: str, state_path: Path = STATE_FILE
+    session: dict, cache_key: str, state_path: Path | None = None
 ) -> None:
-    state_path.parent.mkdir(parents=True, exist_ok=True)
+    path = STATE_FILE if state_path is None else state_path
+    path.parent.mkdir(parents=True, exist_ok=True)
     plaintext = json.dumps(session, separators=(",", ":"))
-    state_path.write_text(openssl_encrypt(plaintext, cache_key) + "\n", encoding="utf-8")
+    path.write_text(openssl_encrypt(plaintext, cache_key) + "\n", encoding="utf-8")
+
+
+def export_cli_session(session: dict, config_root: Path) -> Path:
+    """Export a clean `ncell` CLI session.json (0600) under `<config_root>/ncell-cli/`."""
+    cli_dir = config_root / "ncell-cli"
+    cli_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(cli_dir, 0o700)
+    except OSError:
+        pass
+
+    clean_payload = {
+        "active": session.get("active"),
+        "accounts": session.get("accounts") or [],
+    }
+    target = cli_dir / "session.json"
+    tmp = cli_dir / "session.json.tmp"
+    if tmp.exists():
+        tmp.unlink()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(clean_payload, fh, separators=(",", ":"))
+            fh.flush()
+    except Exception:
+        if tmp.exists():
+            tmp.unlink()
+        raise
+    os.replace(tmp, target)
+    return target
+
+
+def sync_cli_session_back(session: dict, config_root: Path) -> tuple[bool, bool]:
+    """Merge rotated tokens from `<config_root>/ncell-cli/session.json` into `session`.
+
+    Preserves `session["automation"]` metadata and always removes the temporary
+    plaintext directory afterwards. Returns `(found_file, tokens_changed)`.
+    """
+    cli_dir = config_root / "ncell-cli"
+    target = cli_dir / "session.json"
+    found = target.is_file()
+    changed = False
+    try:
+        if found:
+            cli_session = json.loads(target.read_text(encoding="utf-8"))
+            mask_account_secrets(cli_session)
+            new_accounts = cli_session.get("accounts")
+            if isinstance(new_accounts, list) and new_accounts:
+                prev_accounts = session.get("accounts")
+                prev_active = session.get("active")
+                new_active = cli_session.get("active") or prev_active
+                if new_accounts != prev_accounts or new_active != prev_active:
+                    session["accounts"] = new_accounts
+                    session["active"] = new_active
+                    changed = True
+    finally:
+        if cli_dir.exists():
+            shutil.rmtree(cli_dir, ignore_errors=True)
+    return found, changed
 
 
 def active_account(session: dict) -> dict:
@@ -423,13 +573,16 @@ def compute_compensated_send_time(target_npt: datetime, rtts: list[float]) -> tu
     min_rtt = min(steady)
     half_rtt = min(min_rtt / 2.0, MAX_HALF_RTT_SECS)
     target_ts = target_npt.timestamp()
-    midnight_ts = target_npt.replace(second=0, microsecond=0).timestamp()
-    floor_ts = midnight_ts + MIN_SAFETY_AFTER_MIDNIGHT
-    send_ts = (
-        max(target_ts - half_rtt, floor_ts)
-        if target_ts > midnight_ts + 0.5
-        else target_ts - half_rtt
+    # Apply the 00:00:00.700 safety floor only when targeting the initial 00:00:01 boundary.
+    near_midnight_first_sec = (
+        target_npt.hour == 0 and target_npt.minute == 0 and target_npt.second < 2
     )
+    if near_midnight_first_sec:
+        midnight_ts = target_npt.replace(second=0, microsecond=0).timestamp()
+        floor_ts = midnight_ts + MIN_SAFETY_AFTER_MIDNIGHT
+        send_ts = max(target_ts - half_rtt, floor_ts) if target_ts > midnight_ts + 0.5 else target_ts - half_rtt
+    else:
+        send_ts = target_ts - half_rtt
     return send_ts, half_rtt
 
 
@@ -455,6 +608,41 @@ def is_subscribe_success(status: int, raw_body: str) -> bool:
     )
 
 
+def is_duplicate_or_already_subscribed(status: int, raw_body: str) -> bool:
+    """True when Ncell rejects with already-subscribed (PSU2003) or duplicate-request (BIL2006)."""
+    if status == 401:
+        return False
+    try:
+        parsed = json.loads(raw_body)
+    except ValueError:
+        lower = raw_body.lower()
+        return "already subscribed" in lower or "duplicate" in lower
+    hdr = parsed.get("responseHeader") or {}
+    code = str(hdr.get("responseCode") or "").strip()
+    disp = str(hdr.get("responseDescDisplay") or "").strip().upper()
+    desc = str(hdr.get("responseDesc") or "").strip().lower()
+    if disp in DUPLICATE_OR_SUBSCRIBED_DISPLAY_CODES:
+        return True
+    if code in DUPLICATE_OR_SUBSCRIBED_RESPONSE_CODES and (
+        "already subscribed" in desc or "duplicate" in desc or not desc
+    ):
+        return True
+    return "already subscribed" in desc or "duplicate" in desc
+
+
+def choose_retry_wait(
+    status: int,
+    raw_body: str,
+    failed_attempt: int,
+    duplicate_wait: float = DUPLICATE_RETRY_WAIT_SECS,
+    transient_step: float = DEFAULT_RETRY_STEP_SECS,
+) -> tuple[str, float]:
+    """Return `(reason, wait_seconds)` for the next retry attempt."""
+    if is_duplicate_or_already_subscribed(status, raw_body):
+        return "already_subscribed_or_duplicate", max(1.0, duplicate_wait)
+    return "transient_error", retry_wait_secs(failed_attempt, transient_step)
+
+
 def safe_response_summary(raw_body: str) -> str:
     try:
         parsed = json.loads(raw_body)
@@ -474,11 +662,78 @@ def safe_response_summary(raw_body: str) -> str:
         return f"<non-json {len(raw_body)} bytes>"
 
 
-def main() -> int:
+def load_backend_state(
+    use_gist: bool,
+    gist_id: str,
+    gist_token: str,
+    gist_key: str,
+    seed_session_json: str,
+) -> tuple[dict, str]:
+    if use_gist:
+        return load_session_from_gist(gist_id, gist_token, gist_key), ""
+    return load_session_with_cache(seed_session_json)
+
+
+def persist_backend_state(
+    use_gist: bool,
+    gist_id: str,
+    gist_token: str,
+    gist_key: str,
+    cache_key: str,
+    session: dict,
+) -> None:
+    if use_gist:
+        save_session_to_gist(gist_id, gist_token, gist_key, session)
+    else:
+        save_session_to_cache(session, cache_key)
+
+
+def run_sync_session_mode(
+    use_gist: bool,
+    gist_id: str,
+    gist_token: str,
+    gist_key: str,
+    seed_session_json: str,
+    export_dir_raw: str,
+) -> int:
+    mode = "gist" if use_gist else "encrypted-cache"
+    if not export_dir_raw:
+        log("Sync skipped: NCELL_EXPORT_SESSION_DIR is not set.")
+        return 0
+    export_dir = Path(export_dir_raw)
+    session, cache_key = load_backend_state(
+        use_gist, gist_id, gist_token, gist_key, seed_session_json
+    )
+    found, changed = sync_cli_session_back(session, export_dir)
+    saved_ts = (session.get("automation") or {}).get("last_subscribe_server_ts")
+    if changed:
+        persist_backend_state(use_gist, gist_id, gist_token, gist_key, cache_key, session)
+        log(
+            f"Synced rotated CLI session back to {mode} "
+            f"(preserved last_subscribe_server_ts={saved_ts})."
+        )
+    else:
+        log(
+            f"Post-game session sync complete (cli_file_found={found}, tokens_changed=False, "
+            f"last_subscribe_server_ts={saved_ts}); cleaned up temp session dir."
+        )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="RTT-compensated Ncell midnight subscriber.")
+    parser.add_argument(
+        "--sync-session",
+        action="store_true",
+        help="Merge tokens rotated by `ncell` CLI back into encrypted state and delete temp session.",
+    )
+    args = parser.parse_args(argv)
+
     gist_id = os.environ.get("NCELL_GIST_ID", "").strip()
     gist_token = os.environ.get("NCELL_GIST_TOKEN", "").strip()
     gist_key = os.environ.get("NCELL_SESSION_KEY", "").strip()
     seed_session_json = os.environ.get("NCELL_SESSION", "").strip()
+    export_dir_raw = os.environ.get("NCELL_EXPORT_SESSION_DIR", "").strip()
 
     use_gist = bool(gist_id and gist_token and gist_key)
     if not use_gist and not seed_session_json:
@@ -487,7 +742,14 @@ def main() -> int:
             "or set NCELL_GIST_ID + NCELL_GIST_TOKEN + NCELL_SESSION_KEY."
         )
 
-    target_hhmm = os.environ.get("NCELL_TARGET_TIME", "").strip() or DEFAULT_TARGET_HHMM
+    if args.sync_session:
+        return run_sync_session_mode(
+            use_gist, gist_id, gist_token, gist_key, seed_session_json, export_dir_raw
+        )
+
+    explicit_input = os.environ.get("NCELL_TARGET_TIME_INPUT", "").strip()
+    target_hhmm = explicit_input or os.environ.get("NCELL_TARGET_TIME", "").strip() or DEFAULT_TARGET_HHMM
+    explicit_target = bool(explicit_input)
     immediate = os.environ.get("IMMEDIATE", "false").lower() == "true"
     dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
     max_late_secs = float(os.environ.get("MAX_LATE_SECS", str(DEFAULT_MAX_LATE_SECS)))
@@ -495,22 +757,50 @@ def main() -> int:
     retry_step = max(
         1.0, float(os.environ.get("NCELL_RETRY_DELAY_SECS", str(DEFAULT_RETRY_STEP_SECS)))
     )
+    duplicate_retry_secs = max(
+        1.0,
+        float(os.environ.get("NCELL_DUPLICATE_RETRY_SECS", str(DUPLICATE_RETRY_WAIT_SECS))),
+    )
+
+    mode = "gist" if use_gist else "encrypted-cache"
+    cache_existed = STATE_FILE.is_file()
+    session, cache_key = load_backend_state(
+        use_gist, gist_id, gist_token, gist_key, seed_session_json
+    )
+
+    def persist_state() -> None:
+        persist_backend_state(use_gist, gist_id, gist_token, gist_key, cache_key, session)
 
     now_ts = time.time()
-    target_npt = resolve_target_npt(now_ts, immediate=immediate, target_hhmm=target_hhmm)
+    target_npt, target_reason = resolve_effective_target(
+        now_ts=now_ts,
+        immediate=immediate,
+        target_hhmm=target_hhmm,
+        explicit_target=explicit_target,
+        session=session,
+    )
     target_ts = target_npt.timestamp()
     remaining = target_ts - now_ts
 
-    mode = "gist" if use_gist else "encrypted-cache"
+    saved_ts = (session.get("automation") or {}).get("last_subscribe_server_ts")
+    acc = active_account(session)
+    exp_ts = parse_expiry_epoch(acc.get("access_token_expires_at"))
+    exp_rem = f"{exp_ts - now_ts:.0f}s" if exp_ts is not None else "unknown"
+
     log(
-        f"Runner started (mode={mode}, plan=1225, immediate={immediate}, dry_run={dry_run}, "
-        f"target={target_npt.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]} +05:45)."
+        f"Runner started (mode={mode}, cache_exists={cache_existed}, plan=1225, "
+        f"immediate={immediate}, dry_run={dry_run}, saved_last_ts={saved_ts}, "
+        f"token_ttl={exp_rem}, dup_retry={duplicate_retry_secs:.0f}s, max_retries={max_retries})."
+    )
+    log(
+        f"Target resolved: {fmt_dt_npt(target_npt)} +05:45 "
+        f"(reason={target_reason}, wait={remaining:+.1f}s)."
     )
 
     if not immediate and remaining > MAX_WAIT_SECS:
         log(
-            f"Aborting: target midnight is {remaining:.1f}s away (> {MAX_WAIT_SECS:.0f}s limit). "
-            "Pass immediate=true for out-of-window runs."
+            f"Aborting: target is {remaining:.1f}s away (> {MAX_WAIT_SECS:.0f}s limit). "
+            "Pass immediate=true or target_time override for out-of-window runs."
         )
         return 1
     if not immediate and remaining < -max_late_secs:
@@ -520,27 +810,14 @@ def main() -> int:
         )
         return 1
 
-    cache_key = ""
-    if use_gist:
-        session = load_session_from_gist(gist_id, gist_token, gist_key)
-    else:
-        session, cache_key = load_session_with_cache(seed_session_json)
-
-    def persist_state() -> None:
-        if use_gist:
-            save_session_to_gist(gist_id, gist_token, gist_key, session)
-        else:
-            save_session_to_cache(session, cache_key)
-
-    acc = active_account(session)
-    exp_ts = parse_expiry_epoch(acc.get("access_token_expires_at"))
     needs_refresh = exp_ts is None or exp_ts < (target_ts + 180.0) or dry_run or not immediate
-
     deferred_save = False
     if needs_refresh:
         session = refresh_ncell_session(session)
         acc = active_account(session)
-        log("Ncell session token refreshed successfully.")
+        new_exp = parse_expiry_epoch(acc.get("access_token_expires_at"))
+        new_ttl = f"{new_exp - time.time():.0f}s" if new_exp is not None else "unknown"
+        log(f"Ncell session token refreshed successfully (new_ttl={new_ttl}).")
         if target_ts - time.time() > 15.0:
             persist_state()
             log(f"Saved rotated encrypted session ({mode}).")
@@ -608,14 +885,20 @@ def main() -> int:
                 retried_socket = True
                 if conn is not None:
                     conn.close()
-                conn = open_tcp_tls()
-                sent_wall = time.time()
-                t_send = time.monotonic()
-                conn.request("POST", SUBSCRIBE_PATH, body=attempt_body, headers=attempt_headers)
-                resp = conn.getresponse()
-                resp_body = resp.read().decode("utf-8", errors="replace")
-                status = resp.status
-                log(f"Attempt {attempt}: socket reset ({err}); reconnected once.")
+                    conn = None
+                try:
+                    conn = open_tcp_tls()
+                    sent_wall = time.time()
+                    t_send = time.monotonic()
+                    conn.request("POST", SUBSCRIBE_PATH, body=attempt_body, headers=attempt_headers)
+                    resp = conn.getresponse()
+                    resp_body = resp.read().decode("utf-8", errors="replace")
+                    status = resp.status
+                    log(f"Attempt {attempt}: socket reset ({err}); reconnected once.")
+                except (http.client.HTTPException, OSError) as err2:
+                    status = 0
+                    resp_body = f"network error: {err2}"
+                    log(f"Attempt {attempt}: socket reconnect also failed ({err2}).")
             finally:
                 if conn is not None:
                     conn.close()
@@ -625,34 +908,82 @@ def main() -> int:
             if attempt == 1:
                 drift_ms = (sent_wall - send_ts) * 1000
                 log(
-                    f"Dispatched POST /subscribe (attempt 1/{total_attempts}, retried={retried_socket}, send_drift={drift_ms:+.2f} ms).",
+                    f"Dispatched POST /subscribe (attempt 1/{total_attempts}, "
+                    f"retried={retried_socket}, send_drift={drift_ms:+.2f} ms).",
                     at=sent_wall,
                 )
             else:
                 log(
-                    f"Resubscribe attempt {attempt}/{total_attempts} dispatched.",
+                    f"Resubscribe attempt {attempt}/{total_attempts} dispatched "
+                    f"(retried={retried_socket}).",
                     at=sent_wall,
                 )
             log(f"HTTP {status} in {rtt_ms:.1f} ms | {safe_response_summary(resp_body)}")
 
             if is_subscribe_success(status, resp_body):
+                server_ts = extract_server_timestamp(resp_body) or fmt_npt(sent_wall).replace(" ", "T")
+                auto = session.setdefault("automation", {})
+                auto["last_subscribe_server_ts"] = server_ts
+                auto["last_subscribe_recorded_npt"] = fmt_npt(time.time())
+                auto["last_subscribe_attempts"] = attempt
+                persist_state()
+                deferred_save = False
+                next_dt = compute_next_day_target(server_ts)
+                next_str = f"{fmt_dt_npt(next_dt)} +05:45" if next_dt else "default"
+                log(
+                    f"Subscription succeeded on attempt {attempt}/{total_attempts}; "
+                    f"saved serverTimestamp={server_ts} -> next target={next_str}."
+                )
+                if export_dir_raw:
+                    export_path = export_cli_session(session, Path(export_dir_raw))
+                    log(f"Exported clean CLI session for post-subscribe script ({export_path}).")
                 return 0
 
             if attempt >= total_attempts:
                 log(f"Subscription did not succeed after {total_attempts} attempts.")
                 return 1
 
-            wait_secs = retry_wait_secs(attempt, retry_step)
-            log(f"Waiting {wait_secs:.0f}s before retry {attempt}/{max_retries}...")
+            retry_reason, wait_secs = choose_retry_wait(
+                status,
+                resp_body,
+                attempt,
+                duplicate_wait=duplicate_retry_secs,
+                transient_step=retry_step,
+            )
             next_try_at = time.time() + wait_secs
+            log(
+                f"Retry {attempt}/{max_retries} scheduled in {wait_secs:.0f}s "
+                f"(reason={retry_reason}, next_at={fmt_npt(next_try_at)} +05:45)."
+            )
+
             if status == 401:
                 try:
                     session = refresh_ncell_session(session)
                     acc = active_account(session)
-                    deferred_save = True
-                    log("Re-refreshed session token after HTTP 401 before retrying.")
+                    persist_state()
+                    deferred_save = False
+                    log("Re-refreshed & saved session token after HTTP 401.")
                 except Exception as refresh_err:
                     log(f"Token re-refresh failed ({refresh_err}); continuing retry loop.")
+
+            # Sleep until 8s before the next retry, proactively refreshing the access token
+            # if it will expire during the long 121s retry sequence.
+            refresh_window = next_try_at - 8.0
+            if refresh_window > time.time() + 1.0:
+                sleep_until(refresh_window)
+
+            cur_exp = parse_expiry_epoch(acc.get("access_token_expires_at"))
+            if cur_exp is None or cur_exp < next_try_at + 120.0:
+                try:
+                    session = refresh_ncell_session(session)
+                    acc = active_account(session)
+                    persist_state()
+                    deferred_save = False
+                    refreshed_exp = parse_expiry_epoch(acc.get("access_token_expires_at"))
+                    ttl_str = f"{refreshed_exp - time.time():.0f}s" if refreshed_exp else "unknown"
+                    log(f"Proactively refreshed & saved session token before retry {attempt} (ttl={ttl_str}).")
+                except Exception as refresh_err:
+                    log(f"Proactive token refresh failed ({refresh_err}); proceeding with existing token.")
 
             remaining_wait = next_try_at - time.time()
             if remaining_wait > 1.5:
