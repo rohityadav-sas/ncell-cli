@@ -18,11 +18,6 @@ impl Workspace {
         command
     }
     fn library(&self) -> PathBuf {
-        #[cfg(target_os = "macos")]
-        return self
-            .root
-            .join("Library/Application Support/ncell-cli/scripts");
-        #[cfg(not(target_os = "macos"))]
         self.root.join("ncell-cli/scripts")
     }
 }

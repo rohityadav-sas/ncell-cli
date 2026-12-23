@@ -1,5 +1,5 @@
 #!/bin/sh
-# ncell-cli installer for Linux and macOS
+# ncell-cli installer for Linux (x86_64)
 #   curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/ncell-cli/main/install.sh | sh
 #
 # Optional environment variables:
@@ -24,13 +24,11 @@ esac
 # --- platform detection -----------------------------------------------------
 case "$(uname -s)" in
   Linux)  os="linux" ;;
-  Darwin) os="macos" ;;
   *) die "unsupported OS: $(uname -s). On Windows use: irm https://raw.githubusercontent.com/$REPO/main/install.ps1 | iex" ;;
 esac
 case "$(uname -m)" in
   x86_64|amd64)  arch="x86_64" ;;
-  aarch64|arm64) arch="arm64" ;;
-  *) die "unsupported architecture: $(uname -m)" ;;
+  *) die "unsupported architecture: $(uname -m) (only x86_64 is supported)" ;;
 esac
 suffix="${os}-${arch}.zip"
 
@@ -90,7 +88,7 @@ case ":$PATH:" in
   *)
     case "$(basename "${SHELL:-}")" in
       zsh)  rc="~/.zshrc" ;;
-      bash) if [ "$os" = "macos" ]; then rc="~/.bash_profile"; else rc="~/.bashrc"; fi ;;
+      bash) rc="~/.bashrc" ;;
       *)    rc="" ;;
     esac
     say ""

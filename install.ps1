@@ -17,8 +17,7 @@ $InstallDir = [IO.Path]::GetFullPath($InstallDir)
 $cpu = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 $arch = switch ($cpu) {
     'AMD64' { 'x86_64' }
-    'ARM64' { 'arm64' }
-    default { throw "Unsupported architecture: $cpu" }
+    default { throw "Unsupported architecture: $cpu (only x86_64 is supported)" }
 }
 
 $api = if ($Version -eq 'latest') {

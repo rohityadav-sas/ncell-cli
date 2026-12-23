@@ -69,10 +69,7 @@ fn fail(message: impl std::fmt::Display) -> Error {
 pub(super) fn script_directory() -> Result<PathBuf> {
     #[cfg(target_os = "windows")]
     let base = std::env::var_os("APPDATA").map(PathBuf::from);
-    #[cfg(target_os = "macos")]
-    let base = std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join("Library/Application Support"));
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(not(target_os = "windows"))]
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -111,7 +108,6 @@ fn resolve_script(file: PathBuf) -> Result<PathBuf> {
 
 /// Honour the user's editor first; fall back to per-OS openers.
 /// Quoted paths ("C:\Program Files\...") survive via the shell-free splitter.
-/// `open -t` on macOS now passes `-W` so it waits instead of returning at once.
 /// Plain `xdg-open` cannot wait or guarantee an editor, so real editors are
 /// probed first on Linux and $EDITOR always wins everywhere (Windows included).
 /// On Windows, GUI editors such as Notepad launch and depend on the console
@@ -130,9 +126,7 @@ fn editor_arguments() -> Vec<String> {
     }
     #[cfg(target_os = "windows")]
     return vec!["notepad.exe".into()];
-    #[cfg(target_os = "macos")]
-    return vec!["open".into(), "-t".into(), "-W".into()];
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(not(target_os = "windows"))]
     {
         for editor in ["nano", "vim", "vi"] {
             if std::process::Command::new(editor)

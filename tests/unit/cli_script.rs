@@ -3,9 +3,7 @@ use super::*;
 fn uses_system_editor_and_preserves_created_file_on_launch_failure() {
     #[cfg(target_os = "windows")]
     assert_eq!(editor_arguments(), ["notepad.exe"]);
-    #[cfg(target_os = "macos")]
-    assert_eq!(editor_arguments(), ["open", "-t", "-W"]);
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(not(target_os = "windows"))]
     {
         // $EDITOR wins when set; otherwise whichever binary exists on this
         // machine (CI images ship nano and vim/vi), so only the probe family

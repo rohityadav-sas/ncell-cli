@@ -12,7 +12,7 @@
 
 ## Installation
 
-**Quick install (Linux / macOS)**
+**Quick install (Linux)**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rohityadav-sas/ncell-cli/main/install.sh | sh

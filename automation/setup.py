@@ -46,8 +46,6 @@ def default_session_path() -> Path:
     if sys.platform == "win32":
         base = Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming")
         return base / "ncell-cli/session.json"
-    if sys.platform == "darwin":
-        return Path.home() / "Library/Application Support/ncell-cli/session.json"
     base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     return base / "ncell-cli/session.json"
 

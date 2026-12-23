@@ -1518,8 +1518,6 @@ fn run_with(args: Args, runtime: &mut Runtime) -> Result<()> {
 fn open_docs(url: &str) -> Result<()> {
     let (prog, pre): (&str, &[&str]) = if cfg!(windows) {
         ("rundll32.exe", &["url.dll,FileProtocolHandler"])
-    } else if cfg!(target_os = "macos") {
-        ("open", &[])
     } else {
         ("xdg-open", &[])
     };
@@ -2295,11 +2293,7 @@ fn plan_cache_dir() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .map(|p| p.join("ncell-cli/cache"));
-    #[cfg(target_os = "macos")]
-    let base = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .map(|home| home.join("Library/Caches/ncell-cli"));
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(not(target_os = "windows"))]
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute())

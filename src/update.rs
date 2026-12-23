@@ -12,11 +12,7 @@ pub const MAX_BINARY_SIZE: u64 = 64 * 1024 * 1024;
 pub fn target_asset_suffix() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => Some("windows-x86_64.zip"),
-        ("windows", "aarch64") => Some("windows-arm64.zip"),
         ("linux", "x86_64") => Some("linux-x86_64.zip"),
-        ("linux", "aarch64") => Some("linux-arm64.zip"),
-        ("macos", "x86_64") => Some("macos-x86_64.zip"),
-        ("macos", "aarch64") => Some("macos-arm64.zip"),
         _ => None,
     }
 }
