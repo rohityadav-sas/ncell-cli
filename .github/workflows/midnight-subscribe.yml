@@ -40,12 +40,12 @@ jobs:
       IMMEDIATE: ${{ inputs.immediate }}
       DRY_RUN: ${{ inputs.dry_run }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: automation
       - name: Restore encrypted session state
         if: env.NCELL_GIST_ID == ''
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .ncell-state/session.enc
           key: ncell-state-${{ github.run_id }}-${{ github.run_attempt }}
@@ -55,7 +55,7 @@ jobs:
         run: python3 automation/midnight_subscribe.py
       - name: Save updated encrypted session state
         if: always() && env.NCELL_GIST_ID == ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .ncell-state/session.enc
           key: ncell-state-${{ github.run_id }}-${{ github.run_attempt }}

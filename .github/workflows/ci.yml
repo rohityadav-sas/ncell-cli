@@ -15,11 +15,11 @@ jobs:
     # Encoding, docs and formatting never depend on the OS: check once.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Install pinned Rust toolchain
         shell: bash
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - run: python scripts/check-encoding.py
@@ -33,7 +33,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Install pinned Rust toolchain
         shell: bash
         run: rustup show active-toolchain || rustup toolchain install
